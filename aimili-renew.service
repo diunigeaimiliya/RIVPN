@@ -1,0 +1,7 @@
+[Unit]
+Description=Reload the RIVPN Hysteria 2 certificate
+
+[Service]
+Type=oneshot
+ExecStartPre=/bin/sleep 4
+ExecStart=/usr/bin/systemctl try-restart aimili-hy2.service

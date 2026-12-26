@@ -1,0 +1,21 @@
+[Unit]
+Description=RIVPN dashboard
+After=aimili-vpngate-minimal.service
+Wants=aimili-vpngate-minimal.service
+
+[Service]
+DynamicUser=yes
+SupplementaryGroups=aimili-core
+LoadCredential=password:/etc/aimili-vpngate-minimal/password
+LoadCredential=hy2.txt:/etc/aimili-vpngate-minimal/hy2.txt
+Environment=PANEL_PORT=17988
+ExecStart=/usr/bin/python3 -B /opt/aimili-vpngate-minimal/web.py
+Restart=always
+RestartSec=5
+ProtectHome=true
+PrivateDevices=true
+MemoryMax=90M
+RestrictAddressFamilies=AF_UNIX AF_INET
+
+[Install]
+WantedBy=multi-user.target

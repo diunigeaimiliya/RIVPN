@@ -1,0 +1,29 @@
+{
+	admin off
+	default_sni SERVER_IP
+	auto_https disable_redirects
+	servers {
+		protocols h1 h2
+		timeouts {
+			read_header 8s
+			read_body 12s
+			idle 45s
+		}
+	}
+}
+https://SERVER_IP:PANEL_PORT {
+	tls {
+		issuer acme {
+			dir https://acme-v02.api.letsencrypt.org/directory
+			profile shortlived
+			disable_tlsalpn_challenge
+		}
+	}
+	encode zstd gzip
+	respond /healthz 404
+	request_body {
+		max_size 8KB
+	}
+	header -Server
+	reverse_proxy 127.0.0.1:17988
+}

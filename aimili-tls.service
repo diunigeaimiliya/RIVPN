@@ -1,0 +1,19 @@
+[Unit]
+Description=RIVPN HTTPS
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=aimili-tls
+Environment=XDG_DATA_HOME=/var/lib/aimili-tls
+Environment=XDG_CONFIG_HOME=/var/lib/aimili-tls
+ExecStart=/opt/aimili-tls/caddy run --config /opt/aimili-tls/Caddyfile --adapter caddyfile
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+Restart=on-failure
+RestartSec=10
+MemoryMax=110M
+
+[Install]
+WantedBy=multi-user.target

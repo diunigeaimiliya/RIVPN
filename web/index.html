@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RIVPN · VPNGate 控制台</title>
+  <link rel="icon" href="/logo.svg">
+  <link rel="preload" href="/fuji.webp" as="image" fetchpriority="high">
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <noscript>管理面板需要 JavaScript，请在浏览器中启用。</noscript>
+  <main id="login" hidden>
+    <div class="signin card">
+      <div class="signin-photo"></div>
+      <form id="login-form">
+        <div class="brand"><img src="/logo.svg" alt="">RIVPN</div>
+        <h1>登录控制台</h1>
+        <label for="password">管理密码</label>
+        <div class="password-field">
+          <input type="password" id="password" required autocomplete="current-password" placeholder="输入管理密码">
+          <button type="button" class="icon" id="reveal" aria-label="显示密码"><i data-icon="eye"></i></button>
+        </div>
+        <p id="login-error" role="alert"></p>
+        <button class="btn primary" type="submit">登录<i data-icon="arrow-right"></i></button>
+      </form>
+    </div>
+  </main>
+
+  <div id="console" hidden>
+    <header>
+      <div class="wrap bar">
+        <a href="#overview" class="brand"><img src="/logo.svg" alt="">RIVPN</a>
+        <nav>
+          <a href="#overview"><i data-icon="layout-grid"></i>概览</a>
+          <a href="#nodes"><i data-icon="layers"></i>节点池</a>
+          <a href="#logs"><i data-icon="square-terminal"></i>运行日志</a>
+        </nav>
+        <div class="tools">
+          <span id="live" class="status" role="status">正在连接</span>
+          <button id="theme" class="icon" aria-label="切换主题" title="切换主题"><i data-icon="moon"></i></button>
+          <button id="logout" class="icon" title="退出登录" aria-label="退出登录"><i data-icon="log-out"></i></button>
+        </div>
+      </div>
+    </header>
+    <main class="wrap content">
+      <div id="notice" role="alert" hidden></div>
+      <div id="feedback" role="status" hidden>
+        <span id="result"></span>
+        <button class="icon" aria-label="关闭提示" id="dismiss"><i data-icon="x"></i></button>
+      </div>
+      <section id="overview">
+        <div class="heading">
+          <h1>网络概览</h1>
+          <div class="actions">
+            <button class="btn" data-action="check"><i data-icon="activity"></i>检测连接</button>
+            <button class="btn primary" id="open-link"><i data-icon="qr-code"></i>客户端配置</button>
+          </div>
+        </div>
+        <article class="card hero">
+          <div class="hero-photo"></div>
+          <div class="details">
+            <div class="location">
+              <span class="flag" id="flag"></span><strong id="location"></strong>
+              <span class="status pill" id="health"></span>
+            </div>
+            <div class="ip-line">
+              <strong id="ip"></strong>
+              <button class="icon" id="copy-ip" aria-label="复制出口 IP" title="复制出口 IP"><i data-icon="copy"></i></button>
+            </div>
+            <div class="metrics">
+              <div><span><i data-icon="clock-3"></i>连接时长</span><strong id="duration"></strong></div>
+              <div title="通过代理请求 HTTPS 的总耗时"><span><i data-icon="signal"></i>出口延迟</span><strong id="delay"></strong></div>
+              <div class="quality-metric">
+                <button id="exit-quality" aria-haspopup="dialog" disabled>
+                  <span><i data-icon="house"></i>IP 质量<i data-icon="arrow-right"></i></span>
+                  <strong id="type">—</strong>
+                </button>
+              </div>
+            </div>
+          </div>
+        </article>
+        <div class="split">
+          <article class="card trend">
+            <div class="row">
+              <h2>延迟趋势</h2>
+              <select id="interval" aria-label="选择监测时间段">
+                <option value="900">近 15 分钟</option>
+                <option value="1800">近 30 分钟</option>
+                <option value="3600">近 1 小时</option>
+              </select>
+            </div>
+            <div class="chart-frame">
+              <canvas id="chart" role="img" aria-label="HTTPS 请求延迟趋势"></canvas>
+              <span id="tip" hidden></span>
+            </div>
+            <div class="legend"><span>HTTPS 延迟</span><span id="average"></span><span id="last"></span></div>
+          </article>
+          <article class="card route">
+            <div class="row"><h2>连接路径</h2><span id="mode"></span></div>
+            <ol>
+              <li><div><i data-icon="server"></i></div><div><strong>服务器入口</strong><small id="server"></small></div><span>Hysteria2</span></li>
+              <li><div><i data-icon="shuffle"></i></div><div><strong>本地代理</strong><small id="local-proxy"></small></div><span>SOCKS5</span></li>
+              <li><div><i data-icon="globe"></i></div><div><strong id="exit-name"></strong><small id="isp"></small></div><span id="out-proto"></span></li>
+            </ol>
+          </article>
+        </div>
+      </section>
+      <section id="nodes">
+        <div class="heading" id="pool-heading">
+          <h1>节点池</h1>
+          <button class="btn" data-action="auto"><i data-icon="sparkles"></i><span id="auto-label">自动选点</span></button>
+        </div>
+        <article class="card pool">
+          <div class="row pool-head">
+            <h2 id="pool-title">候选节点</h2>
+            <div id="scope" role="group" aria-label="节点范围" hidden>
+              <button id="candidates" aria-pressed="true">候选节点</button>
+              <button id="directory" aria-pressed="false">全部目录</button>
+            </div>
+            <span id="count"></span>
+            <div class="search"><i data-icon="search"></i><input id="query" type="search" placeholder="IP、类型、运营商、ASN" aria-label="搜索 IP、地区、类型、运营商或 ASN"></div>
+            <select id="sort" aria-label="节点排序">
+              <option value="active">当前优先</option>
+              <option value="latency_ms">实测延迟最低</option>
+              <option value="speed_bps">公布带宽最高</option>
+              <option value="sessions">会话数最少</option>
+            </select>
+            <button class="btn" data-action="refresh"><i data-icon="refresh-cw"></i>更新节点</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr>
+                <th>节点 IP</th><th>IP 质量</th><th>地区 / 协议</th>
+                <th title="VPNGate 公布的带宽快照"><button data-sort="speed_bps">公布带宽<i data-icon="arrow-down-up"></i></button></th>
+                <th title="VPNGate 公布的会话数"><button data-sort="sessions">会话数<i data-icon="arrow-down-up"></i></button></th>
+                <th><button data-sort="latency_ms">出口实测<i data-icon="arrow-down-up"></i></button></th><th>操作</th>
+              </tr></thead>
+              <tbody id="rows"></tbody>
+            </table>
+          </div>
+          <p id="empty" class="empty" hidden></p>
+          <div class="pool-foot"><span id="pool-info"></span><button id="more" class="text">查看节点池<i data-icon="arrow-right"></i></button></div>
+        </article>
+      </section>
+      <section id="logs" hidden>
+        <div class="heading">
+          <h1>运行日志</h1>
+          <select id="level" aria-label="日志类别">
+            <option value="">全部事件</option><option value="success">连接成功</option>
+            <option value="warn">警告</option><option value="info">信息</option>
+          </select>
+        </div>
+        <article class="card" id="events"></article>
+      </section>
+    </main>
+  </div>
+  <footer class="wrap">
+    <span>RIVPN VPNGate <span id="version"></span></span>
+    <span>摄影 <a href="https://commons.wikimedia.org/wiki/File:Chuurei-tou_Fujiyoshida_17025277650_c59733d6ba_o.jpg" target="_blank" rel="noreferrer">reggiepen</a> · <a href="https://creativecommons.org/licenses/by/2.0/" target="_blank" rel="noreferrer">CC BY 2.0</a> · 裁切</span>
+  </footer>
+  <dialog id="quality" aria-labelledby="quality-title">
+    <div class="row"><h2 id="quality-title">IP 质量详情</h2><button class="icon close" aria-label="关闭"><i data-icon="x"></i></button></div>
+    <div class="quality-summary">
+      <strong id="quality-ip"></strong>
+      <div id="quality-labels"></div>
+    </div>
+    <dl id="quality-info"></dl>
+    <dl class="quality-stats">
+      <div><dt>出口实测</dt><dd id="quality-delay"></dd></div>
+      <div><dt>公布带宽</dt><dd id="quality-speed"></dd></div>
+      <div><dt>会话数</dt><dd id="quality-sessions"></dd></div>
+    </dl>
+    <p>网络类型参考第三方标签。APNIC 地址段注册地、IP 定位和 VPNGate 所列国家或地区一致时，标为“疑似原生”。带宽和会话数来自 VPNGate 目录快照。</p>
+  </dialog>
+  <dialog id="client" aria-labelledby="client-title">
+    <div class="row"><h2 id="client-title">客户端配置</h2><button class="icon close" aria-label="关闭"><i data-icon="x"></i></button></div>
+    <div id="qr"></div>
+    <strong id="endpoint"></strong>
+    <p>用支持 Hysteria2 的客户端扫码，或复制链接导入。请妥善保管二维码和链接。</p>
+    <button id="copy-link" class="btn primary"><i data-icon="copy"></i>复制链接</button>
+  </dialog>
+  <dialog id="confirm" aria-labelledby="confirm-title">
+    <div class="row"><h2 id="confirm-title">切换节点</h2><button class="icon close" aria-label="关闭"><i data-icon="x"></i></button></div>
+    <p id="confirm-text"></p>
+    <div class="actions"><button class="btn close">取消</button><button class="btn primary" id="accept">确认切换</button></div>
+  </dialog>
+  <div role="status" id="toast" hidden></div>
+</body>
+</html>

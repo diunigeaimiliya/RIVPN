@@ -1,648 +1,549 @@
 #!/usr/bin/env python3
+"""VPNGate supervisor. Only this process may select a tunnel or change routing."""
 from __future__ import annotations
 
-import base64
 import csv
+import fcntl
+import http.client
 import json
+import logging
 import os
 import queue
 import re
-import select
-import shlex
-import socket
+import secrets
+import signal
+import socketserver
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-import urllib.request
+import zlib
 from pathlib import Path
-from typing import Any
 
-VPNGATE_API = "https://www.vpngate.net/api/iphone/"
-IPINFO_API = (
-    "http://ip-api.com/batch?lang=zh-CN&"
-    "fields=status,query,country,regionName,city,isp,org,as,asname,proxy,hosting,mobile"
-)
+import catalog
+import proxy
+import registry
+from tunnel import Tunnel
 
-PREFERRED_COUNTRY = os.environ.get("PREFERRED_COUNTRY", "日本")
-PREFERRED_IP_TYPE = os.environ.get("PREFERRED_IP_TYPE", "residential")
-PREFERRED_QUALITY = os.environ.get("PREFERRED_QUALITY", "normal")
-PROXY_HOST = os.environ.get("PROXY_HOST", "127.0.0.1")
-PROXY_PORT = int(os.environ.get("PROXY_PORT", "7928"))
-TUN_DEVICE = os.environ.get("TUN_DEVICE", "tun0")
-ROUTE_TABLE_ID = os.environ.get("ROUTE_TABLE_ID", "100")
-OPENVPN_CMD = os.environ.get("OPENVPN_CMD", "openvpn")
-OPENVPN_AUTH_USER = os.environ.get("OPENVPN_AUTH_USER", "vpn")
-OPENVPN_AUTH_PASS = os.environ.get("OPENVPN_AUTH_PASS", "vpn")
-CHECK_INTERVAL_SECONDS = int(os.environ.get("CHECK_INTERVAL_SECONDS", "30"))
-SCAN_BATCH_SIZE = int(os.environ.get("SCAN_BATCH_SIZE", "10"))
-OPENVPN_TEST_TIMEOUT_SECONDS = int(os.environ.get("OPENVPN_TEST_TIMEOUT_SECONDS", "15"))
-DATA_DIR = Path(os.environ.get("DATA_DIR", str(Path(__file__).with_name("data"))))
-STATE_FILE = DATA_DIR / "state.json"
-NODES_FILE = DATA_DIR / "nodes.json"
-AUTH_FILE = DATA_DIR / "vpngate_auth.txt"
-CONFIG_DIR = DATA_DIR / "configs"
-IP_CACHE_FILE = DATA_DIR / "ip_cache.json"
-
-COUNTRY_TRANSLATIONS = {
-    "Japan": "日本",
-    "Korea Republic of": "韩国",
-    "Korea": "韩国",
-    "Republic of Korea": "韩国",
-    "United States": "美国",
-    "Hong Kong": "香港",
-    "Taiwan": "台湾",
-    "Singapore": "新加坡",
-}
-
-lock = threading.RLock()
-ip_cache_lock = threading.RLock()
-active_openvpn_process: subprocess.Popen[str] | None = None
-active_node_id = ""
+logger = logging.getLogger("aimili")
+PREFERRED_COUNTRY = os.getenv("PREFERRED_COUNTRY", "日本")
+PREFERRED_IP_TYPE = os.getenv("PREFERRED_IP_TYPE", "residential")
+PREFERRED_QUALITY = os.getenv("PREFERRED_QUALITY", "normal")
+PROXY_HOST = os.getenv("PROXY_HOST", "127.0.0.1")
+PROXY_PORT = int(os.getenv("PROXY_PORT", "7928"))
+TUN_DEVICE = os.getenv("TUN_DEVICE", "tun0")
+ROUTE_TABLE_ID = int(os.getenv("ROUTE_TABLE_ID", "100"))
+DATA_DIR = Path(os.getenv("DATA_DIR", Path(__file__).with_name("data"))).resolve()
+CONTROL = Path(os.getenv("CONTROL_SOCKET", DATA_DIR / "control.sock"))
+INTERVAL = max(10, int(os.getenv("CHECK_INTERVAL_SECONDS", "30")))
+REFRESH = max(300, int(os.getenv("REFRESH_SECONDS", "1800")))
+BATCH = max(1, int(os.getenv("SCAN_BATCH_SIZE", "10")))
+RECOVERY_TTL = 3600
+DIRECTORY_TIMEOUT = 120
 
 
-def log(msg: str) -> None:
-    print(time.strftime("[%Y-%m-%d %H:%M:%S]"), msg, flush=True)
-
-
-def ensure_dirs() -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    if not AUTH_FILE.exists():
-        AUTH_FILE.write_text(f"{OPENVPN_AUTH_USER}\n{OPENVPN_AUTH_PASS}\n", encoding="utf-8")
-        AUTH_FILE.chmod(0o600)
-
-
-def read_json(path: Path, default: Any) -> Any:
+def read_state() -> dict:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return default
+        state = json.loads((DATA_DIR / "state.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    if not isinstance(state, dict):
+        return {}
+    for key in ("history", "events"):
+        if not isinstance(state.get(key), list):
+            state[key] = []
+    state["history"] = [
+        point for point in state["history"][-240:]
+        if isinstance(point, list) and len(point) == 2 and isinstance(point[0], int)
+        and (point[1] is None or isinstance(point[1], int))
+    ]
+    state["events"] = [
+        {"text": event["text"][:256], "level": event["level"], "time": event["time"]}
+        for event in state["events"][-80:]
+        if isinstance(event, dict) and isinstance(event.get("time"), int)
+        and isinstance(event.get("text"), str) and event.get("level") in ("info", "warn", "success")
+    ]
+    return state
 
 
-def write_json(path: Path, data: Any) -> None:
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
-
-
-def state_update(**updates: Any) -> None:
-    with lock:
-        state = read_json(STATE_FILE, {})
-        state.update(updates)
-        write_json(STATE_FILE, state)
-
-
-def safe_name(value: str) -> str:
-    value = re.sub(r"[^A-Za-z0-9_.-]+", "_", value.strip())
-    return value.strip("._") or "node"
-
-
-def parse_int(value: Any) -> int:
-    try:
-        return int(value)
-    except Exception:
-        return 0
-
-
-def parse_vpngate_rows(text: str) -> list[dict[str, str]]:
-    lines = [line for line in text.splitlines() if line and not line.startswith("*")]
-    if lines and lines[0].startswith("#"):
-        lines[0] = lines[0][1:]
-    return list(csv.DictReader(lines))
-
-
-def decode_config(encoded: str) -> str:
-    return base64.b64decode(encoded.encode("ascii"), validate=False).decode("utf-8", errors="replace")
-
-
-def parse_remote(config_text: str, fallback_ip: str = "") -> tuple[str, int, str]:
-    remote_host = fallback_ip
-    remote_port = 0
-    proto = "unknown"
-    for raw_line in config_text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith(("#", ";")):
-            continue
-        parts = line.split()
-        if parts[0].lower() == "proto" and len(parts) >= 2:
-            proto = parts[1].lower()
-        elif parts[0].lower() == "remote" and len(parts) >= 3:
-            remote_host = parts[1]
-            remote_port = int(parts[2]) if parts[2].isdigit() else 0
-    return remote_host, remote_port, proto
-
-
-def fetch_candidates() -> list[dict[str, Any]]:
-    req = urllib.request.Request(
-        VPNGATE_API,
-        headers={"User-Agent": "aimili-vpngate-minimal/1.0", "Accept": "text/plain,*/*"},
-    )
-    with urllib.request.urlopen(req, timeout=45) as resp:
-        text = resp.read().decode("utf-8", errors="replace")
-    rows = parse_vpngate_rows(text)
-    seen_ips = set()
-    candidates: list[dict[str, Any]] = []
-    for row in rows:
-        ip = row.get("IP", "")
-        encoded = row.get("OpenVPN_ConfigData_Base64", "")
-        if not ip or not encoded or ip in seen_ips:
-            continue
-        seen_ips.add(ip)
-        config_text = decode_config(encoded)
-        remote_host, remote_port, proto = parse_remote(config_text, ip)
-        country_long = row.get("CountryLong", "")
-        country = COUNTRY_TRANSLATIONS.get(country_long, country_long)
-        node_id = safe_name(f"{row.get('CountryShort','XX')}_{ip}_{remote_port}_{proto}")
-        candidates.append({
-            "id": node_id,
-            "country": country,
-            "ip": ip,
-            "score": parse_int(row.get("Score")),
-            "ping": parse_int(row.get("Ping")),
-            "remote_host": remote_host,
-            "remote_port": remote_port,
-            "proto": proto,
-            "config_text": config_text,
-            "config_file": str(CONFIG_DIR / f"{node_id}.ovpn"),
-            "probe_status": "not_checked",
-            "latency_ms": 0,
-            "quality": "",
-            "ip_type": "",
-            "location": "",
-            "active": False,
-        })
-    return candidates
-
-
-def load_ip_cache() -> dict[str, dict[str, Any]]:
-    with ip_cache_lock:
-        return read_json(IP_CACHE_FILE, {})
-
-
-def save_ip_cache(cache: dict[str, dict[str, Any]]) -> None:
-    with ip_cache_lock:
-        write_json(IP_CACHE_FILE, cache)
-
-
-def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
-    cache = load_ip_cache()
-    now = time.time()
-    need: list[str] = []
-    for node in nodes:
-        ip = node.get("ip") or node.get("remote_host")
-        if not ip:
-            continue
-        cached = cache.get(ip)
-        if cached and now - cached.get("cached_at", 0) < 7 * 24 * 3600:
-            node.update({k: cached.get(k, "") for k in ["location", "ip_type", "quality"]})
-        else:
-            need.append(ip)
-    if not need:
-        return
-    payload = json.dumps(need).encode("utf-8")
-    req = urllib.request.Request(
-        IPINFO_API,
-        data=payload,
-        headers={"Content-Type": "application/json", "User-Agent": "aimili-vpngate-minimal/1.0"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    except Exception as exc:
-        log(f"ip-api query failed: {exc}")
-        return
-    for item in data:
-        if item.get("status") != "success":
-            continue
-        ip = item.get("query")
-        if not ip:
-            continue
-        ip_type = "residential"
-        quality = "normal"
-        if item.get("mobile"):
-            ip_type = "mobile"
-            quality = "mobile"
-        elif item.get("proxy"):
-            ip_type = "proxy"
-            quality = "proxy"
-        elif item.get("hosting"):
-            ip_type = "hosting"
-            quality = "datacenter"
-        location = " ".join(x for x in [item.get("country"), item.get("regionName"), item.get("city")] if x)
-        cache[ip] = {"ip_type": ip_type, "quality": quality, "location": location, "cached_at": now}
-    save_ip_cache(cache)
-    for node in nodes:
-        ip = node.get("ip") or node.get("remote_host")
-        if ip in cache:
-            node.update({k: cache[ip].get(k, "") for k in ["location", "ip_type", "quality"]})
-
-
-def ping_latency_ms(host: str, port: int, fallback_ping: int = 0) -> int:
-    started = time.time()
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        s.settimeout(5)
-        s.connect((host, port))
-        return max(1, int((time.time() - started) * 1000))
-    except OSError:
-        return fallback_ping if fallback_ping > 0 else 0
-    finally:
+def atomic_write(name: str, contents: str) -> None:
+    with tempfile.NamedTemporaryFile(dir=DATA_DIR, mode="w", encoding="utf-8", delete=False) as file:
+        temp = Path(file.name)
         try:
-            s.close()
-        except Exception:
-            pass
+            file.write(contents)
+            file.flush()
+            temp.replace(DATA_DIR / name)
+        finally:
+            temp.unlink(missing_ok=True)
 
 
-def openvpn_command(config_file: str, dev: str) -> list[str]:
-    cmd = shlex.split(OPENVPN_CMD, posix=False) or ["openvpn"]
-    cmd.extend([
-        "--config", config_file,
-        "--dev", dev,
-        "--dev-type", "tun",
-        "--pull-filter", "ignore", "route-ipv6",
-        "--pull-filter", "ignore", "ifconfig-ipv6",
-        "--route-delay", "2",
-        "--connect-retry-max", "1",
-        "--connect-timeout", str(OPENVPN_TEST_TIMEOUT_SECONDS),
-        "--auth-user-pass", str(AUTH_FILE),
-        "--auth-nocache",
-        "--data-ciphers", "AES-128-CBC:AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305",
-        "--verb", "3",
-        "--route-nopull",
-    ])
-    return cmd
+def preferred(node: dict) -> bool:
+    return (node["country"] == PREFERRED_COUNTRY and node["ip_type"] == PREFERRED_IP_TYPE
+            and node["quality"] == PREFERRED_QUALITY)
 
 
-def stop_process(process: subprocess.Popen[str] | None) -> None:
-    if process is None or process.poll() is not None:
-        return
-    process.terminate()
+def recovery_candidate() -> dict | None:
+    """Only reuse a private, recent profile as a candidate for a fresh probe."""
     try:
-        process.wait(timeout=8)
-    except subprocess.TimeoutExpired:
-        process.kill()
+        descriptor = os.open(DATA_DIR / "last_good.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, encoding="utf-8") as file:
+            info = os.fstat(file.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                return None
+            if info.st_size > 128 * 1024:
+                return None
+            cached = json.load(file)
+        if not 0 <= time.time() - cached["verified_at"] < RECOVERY_TTL:
+            return None
+        node = catalog.validated_candidate(cached["node"])
+        if node["id"] == cached["node"]["id"] and preferred(node):
+            return node
+    except (OSError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
+        pass
+    return None
 
 
-def kill_existing_openvpn_processes() -> None:
-    if not sys.platform.startswith("linux"):
-        return
-    subprocess.run(["pkill", "-f", f"openvpn.*{TUN_DEVICE}"], capture_output=True, timeout=2)
-    subprocess.run(["pkill", "-f", f"openvpn.*{DATA_DIR}"], capture_output=True, timeout=2)
-
-
-def run_openvpn_until_ready(config_file: str, dev: str, keep_alive: bool) -> tuple[bool, str, subprocess.Popen[str] | None]:
-    try:
-        process = subprocess.Popen(
-            openvpn_command(config_file, dev),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            cwd=str(DATA_DIR),
-        )
-    except Exception as exc:
-        return False, str(exc), None
-
-    lines: queue.Queue[str | None] = queue.Queue()
-    startup_done = [False]
-
-    def reader() -> None:
-        assert process.stdout is not None
-        for line in process.stdout:
-            if not startup_done[0]:
-                lines.put(line.rstrip())
-            elif keep_alive:
-                log(f"OpenVPN: {line.rstrip()}")
-        if not startup_done[0]:
-            lines.put(None)
-
-    threading.Thread(target=reader, daemon=True).start()
-    started = time.time()
-    tail: list[str] = []
-    ok = False
-    message = "OpenVPN did not complete initialization."
-    while time.time() - started < OPENVPN_TEST_TIMEOUT_SECONDS:
-        try:
-            line = lines.get(timeout=0.5)
-        except queue.Empty:
-            if process.poll() is not None:
-                break
-            continue
-        if line is None:
-            break
-        tail.append(line)
-        tail = tail[-8:]
-        lower = line.lower()
-        if keep_alive:
-            log(f"OpenVPN: {line}")
-        if "initialization sequence completed" in lower:
-            ok = True
-            message = "connected"
-            break
-        if "auth_failed" in lower or "fatal error" in lower:
-            message = line[-220:]
-            break
-    startup_done[0] = True
-    if not keep_alive or not ok:
-        stop_process(process)
-        process = None
-    return ok, message, process
-
-
-def cleanup_policy_routing() -> None:
-    subprocess.run(["ip", "rule", "del", "table", ROUTE_TABLE_ID], capture_output=True, timeout=2)
-    subprocess.run(["ip", "route", "flush", "table", ROUTE_TABLE_ID], capture_output=True, timeout=2)
-
-
-def setup_policy_routing(interface: str) -> None:
-    cleanup_policy_routing()
-    subprocess.run(["ip", "route", "add", "default", "dev", interface, "table", ROUTE_TABLE_ID], check=True, timeout=2)
-    subprocess.run(["ip", "rule", "add", "oif", interface, "table", ROUTE_TABLE_ID], check=True, timeout=2)
-
-
-def stop_active_openvpn() -> None:
-    global active_openvpn_process, active_node_id
-    cleanup_policy_routing()
-    stop_process(active_openvpn_process)
-    active_openvpn_process = None
-    active_node_id = ""
-    kill_existing_openvpn_processes()
-
-
-def connect_node(node: dict[str, Any]) -> str:
-    global active_openvpn_process, active_node_id
-    stop_active_openvpn()
-    config_path = Path(node["config_file"])
-    config_path.write_text(node.get("config_text") or "", encoding="utf-8")
-    ok, message, process = run_openvpn_until_ready(str(config_path), TUN_DEVICE, keep_alive=True)
-    if not ok or process is None:
-        raise RuntimeError(message)
-    active_openvpn_process = process
-    active_node_id = node["id"]
-    setup_policy_routing(TUN_DEVICE)
-    nodes = read_json(NODES_FILE, [])
-    for item in nodes:
-        item["active"] = item.get("id") == node["id"]
-    write_json(NODES_FILE, nodes)
-    state_update(active_openvpn_node_id=node["id"], last_check_message=f"Connected {node['id']}")
-    return node["id"]
-
-
-def is_preferred(node: dict[str, Any]) -> bool:
-    return (
-        node.get("country") == PREFERRED_COUNTRY
-        and node.get("quality") == PREFERRED_QUALITY
-        and node.get("ip_type") == PREFERRED_IP_TYPE
-    )
-
-
-def sorted_preferred(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    preferred = [n for n in nodes if n.get("probe_status") == "available" and is_preferred(n)]
-    preferred.sort(key=lambda n: (parse_int(n.get("latency_ms")) or 999999, -parse_int(n.get("score"))))
-    return preferred
-
-
-def test_node(node: dict[str, Any], idx: int) -> dict[str, Any]:
-    config_path = Path(node["config_file"])
-    config_path.write_text(node.get("config_text") or "", encoding="utf-8")
-    latency = ping_latency_ms(str(node.get("remote_host") or node.get("ip")), parse_int(node.get("remote_port")), parse_int(node.get("ping")))
-    ok, message, _ = run_openvpn_until_ready(str(config_path), f"tun{idx}", keep_alive=False)
-    result = dict(node)
-    result["latency_ms"] = latency
-    result["probe_status"] = "available" if ok else "unavailable"
-    result["probe_message"] = message
+def verify_exit(node: dict, address: tuple) -> dict:
+    result = proxy.probe_exit(*address)
+    if result["exit_country"] != node["country_code"] or result["proxy_ip"] != node["ip"]:
+        raise ValueError("出口与候选 IP 或地区不符")
     return result
 
 
-def check_proxy_health() -> bool:
-    if active_openvpn_process is None or active_openvpn_process.poll() is not None:
-        return False
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(1.5)
-        s.connect((PROXY_HOST, PROXY_PORT))
-        s.close()
-        return Path(f"/sys/class/net/{TUN_DEVICE}").exists()
-    except Exception:
-        return False
+class Control(socketserver.StreamRequestHandler):
+    timeout = 2
 
-
-def create_connection(address: tuple[str, int], timeout: float = 20.0) -> socket.socket:
-    host, port = address
-    err = None
-    for res in socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM):
-        af, socktype, proto, _, sa = res
-        sock = None
+    def handle(self):
         try:
-            sock = socket.socket(af, socktype, proto)
-            sock.settimeout(timeout)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, TUN_DEVICE.encode("utf-8"))
-            sock.connect(sa)
-            return sock
-        except OSError as exc:
-            err = exc
-            if sock is not None:
-                sock.close()
-    raise err or OSError("getaddrinfo failed")
-
-
-def recv_exact(sock: socket.socket, size: int) -> bytes:
-    data = b""
-    while len(data) < size:
-        chunk = sock.recv(size - len(data))
-        if not chunk:
-            raise ConnectionError("unexpected disconnect")
-        data += chunk
-    return data
-
-
-def relay(left: socket.socket, right: socket.socket) -> None:
-    sockets = [left, right]
-    while True:
-        readable, _, errored = select.select(sockets, [], sockets, 120)
-        if errored:
-            return
-        for source in readable:
-            target = right if source is left else left
-            data = source.recv(65536)
-            if not data:
-                return
-            target.sendall(data)
-
-
-def socks5_client(client: socket.socket) -> None:
-    upstream = None
-    try:
-        methods_count = recv_exact(client, 1)[0]
-        recv_exact(client, methods_count)
-        client.sendall(b"\x05\x00")
-        version, command, _, address_type = recv_exact(client, 4)
-        if version != 5 or command != 1:
-            client.sendall(b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00")
-            return
-        if address_type == 1:
-            host = socket.inet_ntoa(recv_exact(client, 4))
-        elif address_type == 3:
-            host = recv_exact(client, recv_exact(client, 1)[0]).decode("idna")
-        elif address_type == 4:
-            host = socket.inet_ntop(socket.AF_INET6, recv_exact(client, 16))
-        else:
-            client.sendall(b"\x05\x08\x00\x01\x00\x00\x00\x00\x00\x00")
-            return
-        port = int.from_bytes(recv_exact(client, 2), "big")
-        upstream = create_connection((host, port), timeout=20)
-        client.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
-        relay(client, upstream)
-    finally:
-        client.close()
-        if upstream:
-            upstream.close()
-
-
-def read_http_header(client: socket.socket, first_byte: bytes) -> bytes:
-    data = first_byte
-    while b"\r\n\r\n" not in data and len(data) < 65536:
-        chunk = client.recv(4096)
-        if not chunk:
-            break
-        data += chunk
-    return data
-
-
-def http_client(client: socket.socket, first_byte: bytes) -> None:
-    upstream = None
-    try:
-        header = read_http_header(client, first_byte)
-        head, rest = header.split(b"\r\n\r\n", 1)
-        lines = head.decode("iso-8859-1", errors="replace").split("\r\n")
-        method, target, version = lines[0].split(" ", 2)
-        if method.upper() == "CONNECT":
-            host, _, port_text = target.partition(":")
-            port = parse_int(port_text) or 443
-            upstream = create_connection((host, port), timeout=20)
-            client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            if rest:
-                upstream.sendall(rest)
-            relay(client, upstream)
-            return
-        from urllib.parse import urlsplit, urlunsplit
-        parsed = urlsplit(target)
-        if not parsed.hostname:
-            client.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
-            return
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        path = urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
-        headers = [line for line in lines[1:] if not line.lower().startswith(("proxy-connection:", "connection:"))]
-        request = f"{method} {path} {version}\r\n" + "\r\n".join(headers) + "\r\nConnection: close\r\n\r\n"
-        upstream = create_connection((parsed.hostname, port), timeout=20)
-        upstream.sendall(request.encode("iso-8859-1") + rest)
-        relay(client, upstream)
-    except Exception:
-        try:
-            client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-        except Exception:
-            pass
-    finally:
-        client.close()
-        if upstream:
-            upstream.close()
-
-
-def proxy_client(client: socket.socket) -> None:
-    try:
-        client.settimeout(30)
-        first = recv_exact(client, 1)
-        if first == b"\x05":
-            socks5_client(client)
-        else:
-            http_client(client, first)
-    except Exception:
-        try:
-            client.close()
-        except Exception:
-            pass
-
-
-def start_proxy_server() -> None:
-    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    server.bind((PROXY_HOST, PROXY_PORT))
-    server.listen(256)
-    log(f"proxy listening on {PROXY_HOST}:{PROXY_PORT} via {TUN_DEVICE}")
-    while True:
-        client, _ = server.accept()
-        threading.Thread(target=proxy_client, args=(client,), daemon=True).start()
-
-
-def maintain() -> None:
-    ensure_dirs()
-    while True:
-        try:
-            nodes = read_json(NODES_FILE, [])
-            active = next((n for n in nodes if n.get("active")), None)
-            if active and is_preferred(active) and check_proxy_health():
-                state_update(active_openvpn_node_id=active.get("id"), last_check_message=f"keep current preferred node: {active.get('id')}")
-                time.sleep(CHECK_INTERVAL_SECONDS)
-                continue
-
-            candidates = fetch_candidates()
-            write_json(NODES_FILE, candidates)
-            tested = read_json(NODES_FILE, [])
-            ordered = sorted(
-                [n for n in tested if not n.get("active")],
-                key=lambda n: (0 if n.get("country") == PREFERRED_COUNTRY else 1, -parse_int(n.get("score")), parse_int(n.get("ping"))),
+            request = json.loads(self.rfile.readline(512))
+            response = self.server.manager.request(
+                request["action"], request.get("id", ""), request.get("if_revision")
             )
-            idx_base = 10
-            for start in range(0, len(ordered), SCAN_BATCH_SIZE):
-                batch = ordered[start:start + SCAN_BATCH_SIZE]
-                log(f"testing batch {start // SCAN_BATCH_SIZE + 1}: {[n['id'] for n in batch]}")
-                results = []
-                for offset, node in enumerate(batch, start=idx_base):
-                    results.append(test_node(node, offset))
-                enrich_ip_info(results)
-                current = read_json(NODES_FILE, [])
-                mapping = {n['id']: n for n in results}
-                for item in current:
-                    if item['id'] in mapping:
-                        item.update(mapping[item['id']])
-                write_json(NODES_FILE, current)
-                preferred = sorted_preferred(current)
-                if preferred:
-                    chosen = preferred[0]
-                    if not active or active.get("id") != chosen.get("id") or not check_proxy_health():
-                        log(f"connecting preferred node: {chosen['id']}")
-                        connect_node(chosen)
-                    break
+            self.wfile.write(json.dumps(response, separators=(",", ":")).encode() + b"\n")
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            return
+
+
+class Manager:
+    def __init__(self, gateway):
+        self.gateway = gateway
+        self.commands = queue.SimpleQueue()
+        self.slots = [Tunnel(TUN_DEVICE, ROUTE_TABLE_ID, DATA_DIR, self.tunnel_exited),
+                      Tunnel(TUN_DEVICE + "b", ROUTE_TABLE_ID + 10000, DATA_DIR, self.tunnel_exited)]
+        self.tunnel = None
+        self.active = None
+        recovery = recovery_candidate()
+        self.nodes = [recovery] if recovery else []
+        self.lock = threading.Lock()
+        self.pending = None
+        self.worker = None
+        self.allocations = None
+        self.registry_at = 0
+        self.refresh_at = self.check_at = 0
+        self.backoff = 30
+        self.attempts = 0
+        self.saved = {}
+        self.cached_id = ""
+        self.cache_until = 0
+        previous = read_state()
+        self.last_good = recovery["id"] if recovery else previous.get("active_openvpn_node_id", "")
+        self.state = {
+            "country": PREFERRED_COUNTRY, "ip_type": PREFERRED_IP_TYPE,
+            "server": os.getenv("SERVER_IP", ""), "port": int(os.getenv("HY2_PORT", "9990")),
+            "local_proxy": f"{PROXY_HOST}:{PROXY_PORT}", "busy": "", "target": "",
+            "action_id": "", "last_action": None, "refreshing": False,
+            "proxy_ok": False, "proxy_ip": "", "proxy_latency_ms": None,
+            "active_openvpn_node_id": "", "connected_at": None, "checked_at": None,
+            "refreshed_at": None, "mode": "auto", "last_check_message": "正在启动",
+            "history": previous.get("history", []), "events": previous.get("events", []),
+        }
+        pending = previous.get("action_id")
+        if isinstance(pending, str) and re.fullmatch("[0-9a-f]{16}", pending):
+            self.state["last_action"] = {"id": pending, "ok": False, "message": "服务已重启，请重新操作"}
+        self.publish()
+
+    def tunnel_exited(self, process) -> None:
+        # A terminated child should wake the manager before the next health check.
+        self.commands.put(("exit", None, process))
+
+    def request(self, action: str, node_id: str = "", if_revision: str | None = None) -> dict:
+        """Queue one user action. Status reflects the accepted request immediately."""
+        with self.lock:
+            if action == "status":
+                if if_revision == self.revision:
+                    return {"not_modified": True, "revision": self.revision}
+                if self.pending:
+                    name, target, ticket = self.pending
+                    return dict(self.snapshot, busy=name, target=target, action_id=ticket, revision=self.revision)
+                return dict(self.snapshot, revision=self.revision)
+            if action not in ("check", "refresh", "auto", "switch"):
+                return {"error": "操作无效"}
+            if action == "switch" and node_id not in self.snapshot["eligible"]:
+                return {"error": "节点已更新，请重新选择"}
+            if self.pending or self.snapshot["busy"]:
+                return {"error": "已有任务运行中，请稍后重试"}
+            ticket = secrets.token_hex(8)
+            self.pending = (action, node_id, ticket)
+            self.revision = secrets.token_hex(8)
+            self.commands.put(self.pending)
+            return {"ok": True, "action_id": ticket}
+
+    def _save(self, name, data):
+        if self.saved.get(name) == data:
+            return
+        try:
+            atomic_write(name, json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+            self.saved[name] = data
+        except (OSError, UnicodeError) as exc:
+            logger.warning("Cannot save %s: %s", name, exc)
+
+    def publish(self, message="", level="info", **updates):
+        self.state.update(updates)
+        if message:
+            logger.info("%s", message)
+            self.state["last_check_message"] = message
+            events = self.state["events"] + [{"time": int(time.time()), "text": message, "level": level}]
+            self.state["events"] = events[-80:]
+        public = []
+        allocations = self.allocations if time.monotonic() < self.registry_at else None
+        for node in self.nodes:
+            item = {key: value for key, value in node.items() if key != "config_text"}
+            item["active"] = node is self.active
+            registry.annotate(item, allocations)
+            public.append(item)
+        eligible = [n["id"] for n in self.nodes if preferred(n)]
+        self._save("nodes.json", public)
+        self._save("state.json", self.state.copy())
+        with self.lock:
+            self.snapshot = dict(self.state, nodes=public, eligible=eligible)
+            self.revision = secrets.token_hex(8)
+            if "last_action" in updates:
+                self.pending = None
+
+    def _fetch_registry(self):
+        # This optional report must never hold up directory updates or tunnel checks.
+        try:
+            table, lifetime = registry.load(DATA_DIR / "apnic.gz")
+        except (OSError, EOFError, ValueError, http.client.HTTPException, zlib.error) as exc:
+            logger.warning("APNIC report unavailable (%s)", type(exc).__name__)
+            table, lifetime = None, 1800
+        self.commands.put(("registry", table, time.monotonic() + lifetime))
+
+    def _fetch(self, deadline, active_ip=""):
+        # Network access never takes the supervisor lock or changes live nodes.
+        extra = {"ip": active_ip} if active_ip else {}
+        try:
+            nodes = catalog.fetch_candidates(country=PREFERRED_COUNTRY)
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Directory timeout")
+            # A connected relay can leave the public list without disconnecting.
+            catalog.enrich_ip_info(nodes + [extra] if extra else nodes, DATA_DIR / "ip_cache.json")
+        except (OSError, EOFError, ValueError, RuntimeError, http.client.HTTPException, csv.Error, zlib.error) as exc:
+            logger.warning("Directory unavailable (%s)", type(exc).__name__)
+            nodes = None
+        except Exception:
+            # Always send a completion to the supervisor if a parser fails unexpectedly.
+            logger.exception("Unexpected directory failure")
+            nodes = None
+        # A concurrent tunnel handshake may delay event handling. Enforce
+        # the download deadline at completion, not at queue dispatch.
+        if time.monotonic() >= deadline:
+            nodes = None
+        result = (nodes, extra) if nodes else None
+        self.commands.put(("directory", result, threading.current_thread()))
+
+    def refresh(self):
+        if self.state["refreshing"]:
+            return  # A manual request can join a scheduled refresh.
+        if self.worker and self.worker.is_alive():
+            # A socket timeout applies per read. Never accumulate stuck workers.
+            self.finish_refresh(None)
+            return
+        self.refresh_at = time.monotonic() + DIRECTORY_TIMEOUT
+        active_ip = self.active["ip"] if self.active else ""
+        self.worker = threading.Thread(target=self._fetch, args=(self.refresh_at, active_ip), name="directory", daemon=True)
+        try:
+            self.worker.start()
+        except RuntimeError:
+            self.finish_refresh(None)
+            return
+        busy = "refresh" if not self.nodes or self.state["action_id"] else ""
+        self.publish("正在更新 VPNGate 节点库", busy=busy, refreshing=True)
+
+    def finish_refresh(self, result):
+        self.state.update(refreshing=False, busy="", target="")
+        nodes, extra = result or ([], {})
+        labelled = any(node.get("ip_type") for node in nodes)
+        # A valid directory with zero selectable nodes is still useful for inspection.
+        # Keep the last labelled snapshot during a complete IP service outage.
+        if nodes and (labelled or not any(node.get("ip_type") for node in self.nodes)):
+            self.merge_directory(nodes, extra)
+        if labelled:
+            count = sum(preferred(n) for n in self.nodes)
+            message = f"节点库已更新，{count} 个符合筛选条件"
+            self.state["refreshed_at"] = int(time.time())
+            self.refresh_at = time.monotonic() + (REFRESH if count else min(REFRESH, 300))
+            self.backoff = 30
+            if not self.active:
+                self.check_at = 0
+            level = "info"
+        else:
+            message = f"节点库更新失败，{self.backoff} 秒后重试"
+            self.refresh_at = time.monotonic() + self.backoff
+            self.backoff = min(300, self.backoff * 2)
+            level = "warn"
+        if self.state["action_id"]:
+            self.finish_action(labelled, message, level)
+        else:
+            self.publish(message, level)
+
+    def merge_directory(self, nodes, extra=None):
+        known = {n["id"]: n for n in self.nodes}
+        for node in nodes:
+            old = known.get(node["id"])
+            if old:
+                node.update(
+                    probe_status=old.get("probe_status", "not_checked"),
+                    latency_ms=old.get("latency_ms", 0),
+                    failed_at=old.get("failed_at", 0),
+                )
+        # A healthy public relay can rotate off the directory between updates.
+        if self.active:
+            live = next((n for n in nodes if n["id"] == self.active["id"]), None)
+            if live:
+                # Only cache the actual profile that passed the exit check.
+                live["config_text"] = self.active["config_text"]
+                self.active = live
             else:
-                log("no preferred residential node found in this round")
-        except Exception as exc:
-            log(f"maintain loop error: {exc}")
-        time.sleep(CHECK_INTERVAL_SECONDS)
+                if extra and self.active["ip"] == extra["ip"]:
+                    self.active.update(extra)
+                nodes = [self.active] + nodes
+        nodes.sort(key=lambda n: (not preferred(n), -n["score"]))
+        self.nodes = nodes
+
+    def record(self, result: dict, message=""):
+        now = int(time.time())
+        self.active.update(probe_status="available", latency_ms=result["proxy_latency_ms"], failed_at=0)
+        point = [now, result["proxy_latency_ms"]]
+        self.publish(message, "success", **result, proxy_ok=True, checked_at=now,
+                     history=(self.state["history"] + [point])[-240:])
+        if self.cached_id != self.active["id"] or now >= self.cache_until:
+            try:
+                atomic_write("last_good.json", json.dumps({"verified_at": now, "node": self.active}))
+                self.cached_id = self.active["id"]
+                self.cache_until = now + 600
+            except OSError as exc:
+                logger.warning("Cannot save recovery profile: %s", exc)
+
+    def switch(self, node: dict, mode: str) -> bool:
+        if node is self.active:
+            self.state["mode"] = mode
+            return self.check(True)
+        slot = next((s for s in self.slots if s is not self.tunnel and s.available()), None)
+        if not slot:
+            raise RuntimeError("Both tunnel devices or routing tables are in use")
+        self.publish(f"正在验证 {node['ip']}", busy="switch", target=node["id"])
+        try:
+            slot.start(node["config_text"])
+            test = proxy.start_proxy(PROXY_HOST, 0, slot.device)
+            try:
+                result = verify_exit(node, test.server_address)
+            finally:
+                test.close()
+            if not slot.alive:
+                raise OSError("Tunnel closed during probe")
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            slot.close()
+            logger.warning("Candidate failed: %s", exc)
+            node.update(probe_status="unavailable", latency_ms=0, failed_at=time.time())
+            self.publish(f"{node['ip']} 连接或出口验证失败", "warn")
+            return False
+        except Exception:
+            slot.close()
+            raise
+
+        previous = self.tunnel
+        self.gateway.device = slot.device
+        self.active, self.tunnel = node, slot
+        self.attempts = 0
+        self.last_good = node["id"]
+        self.state.update(active_openvpn_node_id=node["id"], mode=mode, connected_at=int(time.time()))
+        if previous:
+            previous.close()
+        self.record(result, f"已连接 {node['ip']}，HTTPS 出口验证通过")
+        return True
+
+    def select(self) -> bool:
+        # Try one candidate per iteration so pending directory results and
+        # control requests can be handled between OpenVPN handshakes.
+        now = time.time()
+        candidates = [
+            node for node in self.nodes
+            if preferred(node) and node is not self.active and node.get("failed_at", 0) <= now - INTERVAL
+        ]
+        if not candidates:
+            self.attempts = 0
+            return False
+        node = min(candidates, key=lambda n: (n.get("failed_at", 0), n["id"] != self.last_good,
+                                              n["proto"] != "udp", -n["score"]))
+        if self.switch(node, "auto"):
+            return True
+        self.attempts += 1
+        if self.attempts >= BATCH or len(candidates) == 1:
+            self.attempts = 0
+            self.publish("本轮未找到可用出口，稍后自动重试", "warn")
+            if not self.state["refreshing"] and self.backoff == 30:
+                self.refresh_at = min(self.refresh_at, time.monotonic() + 60)
+        return False
+
+    def check(self, manual: bool) -> bool:
+        for attempt in range(2):
+            if not self.tunnel.alive:
+                break
+            try:
+                result = verify_exit(self.active, self.gateway.server_address)
+            except ValueError:
+                break
+            except OSError:
+                if not attempt:
+                    self.publish("出口探测超时，正在复测", "warn", busy="check")
+                continue
+            self.record(result, "手动检测通过" if manual else "")
+            return True
+        self.gateway.device = None
+        self.tunnel.close()
+        self.active.update(probe_status="unavailable", latency_ms=0, failed_at=time.time())
+        self.active = self.tunnel = None
+        now = int(time.time())
+        self.publish("当前出口不可用，正在自动重选", "warn", proxy_ok=False, proxy_ip="",
+                     proxy_latency_ms=None, active_openvpn_node_id="", checked_at=now,
+                     connected_at=None, exit_country="", mode="auto", busy="auto",
+                     history=(self.state["history"] + [[now, None]])[-240:])
+        return False
+
+    def finish_action(self, ok: bool, message: str, level: str = ""):
+        result = {"id": self.state["action_id"], "ok": ok, "message": message}
+        self.publish(message if level else "", level, busy="", target="", action_id="", last_action=result)
+
+    def handle_action(self, action: str, node_id: str, ticket: str):
+        self.publish(busy=action, target=node_id, action_id=ticket)
+        if action == "refresh":
+            self.refresh()
+            return
+        if action == "switch":
+            node = next((n for n in self.nodes if n["id"] == node_id and preferred(n)), None)
+            if not node:
+                self.finish_action(False, "节点已下线，请重新选择", "warn")
+                return
+            ok = self.switch(node, "manual")
+        elif action == "check":
+            if not self.active:
+                self.finish_action(False, "当前没有已连接的出口", "warn")
+                return
+            ok = self.check(True)
+        else:
+            self.publish("已启用自动选点", mode="auto")
+            ok = True
+        self.finish_action(ok, self.state["last_check_message"])
+        if not self.active:
+            self.check_at = 0
+        elif ok and action != "auto":
+            self.check_at = time.monotonic() + INTERVAL
+
+    def step(self):
+        delay = max(0, min(self.refresh_at, self.check_at) - time.monotonic())
+        try:
+            action, payload, ticket = self.commands.get(timeout=delay)
+        except queue.Empty:
+            action = ""
+        if action == "directory":
+            if ticket is self.worker and self.state["refreshing"]:
+                self.finish_refresh(payload)
+        elif action == "registry":
+            self.allocations = payload
+            self.registry_at = ticket
+            self.publish()
+        elif action == "exit":
+            # A staging probe or previous tunnel may exit after a handoff.
+            if self.tunnel and self.tunnel.process is ticket:
+                self.check_at = 0
+        elif action:
+            try:
+                self.handle_action(action, payload, ticket)
+            except Exception:
+                # Only fail the command that raised. An unrelated automatic
+                # probe cannot complete a manual refresh still in flight.
+                self.finish_action(False, "操作异常，请稍后重试")
+                raise
+
+        if self.pending and not self.state["action_id"]:
+            return
+        if time.monotonic() >= self.refresh_at:
+            if self.state["refreshing"]:
+                self.finish_refresh(None)
+            else:
+                self.refresh()
+        if time.monotonic() < self.check_at:
+            return
+        if self.active:
+            self.check(False)
+        if not self.active and self.nodes:
+            if self.pending and not self.state["action_id"]:
+                return
+            self.select()
+        self.check_at = time.monotonic() + (0 if self.attempts else INTERVAL)
+        busy = "refresh" if self.state["refreshing"] and (not self.nodes or self.state["action_id"]) else ""
+        if self.state["busy"] != busy or self.state["target"]:
+            self.publish(busy=busy, target="")
+
+    def run(self):
+        while True:
+            try:
+                if time.monotonic() >= self.registry_at:
+                    self.allocations = None
+                    self.registry_at = time.monotonic() + 1800
+                    threading.Thread(target=self._fetch_registry, name="apnic", daemon=True).start()
+                    self.registry_at = float("inf")  # The worker queues its next refresh time.
+                self.step()
+            except Exception:
+                logger.exception("Supervisor error")
+                self.publish("运行异常，稍后重试", "warn", busy="", target="")
+                self.check_at = time.monotonic() + INTERVAL
 
 
-def print_config() -> None:
-    print(json.dumps({
-        "PREFERRED_COUNTRY": PREFERRED_COUNTRY,
-        "PREFERRED_IP_TYPE": PREFERRED_IP_TYPE,
-        "PREFERRED_QUALITY": PREFERRED_QUALITY,
-        "PROXY_HOST": PROXY_HOST,
-        "PROXY_PORT": PROXY_PORT,
-        "TUN_DEVICE": TUN_DEVICE,
-        "ROUTE_TABLE_ID": ROUTE_TABLE_ID,
-        "DATA_DIR": str(DATA_DIR),
-    }, ensure_ascii=False, indent=2))
-
-
-def main() -> None:
+def main():
     if "--print-config" in sys.argv:
-        print_config()
+        names = ("PREFERRED_COUNTRY", "PREFERRED_IP_TYPE", "PREFERRED_QUALITY", "PROXY_HOST",
+                 "PROXY_PORT", "TUN_DEVICE", "ROUTE_TABLE_ID", "DATA_DIR")
+        print(json.dumps({key: globals()[key] for key in names}, ensure_ascii=False, default=str, indent=2))
         return
-    ensure_dirs()
-    threading.Thread(target=start_proxy_server, daemon=True).start()
-    maintain()
+    if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{0,13}", TUN_DEVICE) or not 1 <= ROUTE_TABLE_ID <= 251:
+        raise ValueError("Invalid tunnel name or routing table")
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    os.umask(0o077)
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    with (DATA_DIR / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        user = os.getenv("OPENVPN_AUTH_USER", "vpn")
+        password = os.getenv("OPENVPN_AUTH_PASS", "vpn")
+        atomic_write("vpngate_auth.txt", f"{user}\n{password}\n")
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+        gateway = proxy.start_proxy(PROXY_HOST, PROXY_PORT, None)
+        manager = Manager(gateway)
+        CONTROL.unlink(missing_ok=True)
+        try:
+            with socketserver.UnixStreamServer(str(CONTROL), Control) as control:
+                control.manager = manager
+                CONTROL.chmod(0o660)
+                threading.Thread(target=control.serve_forever, daemon=True).start()
+                manager.run()
+        finally:
+            gateway.close()
+            for slot in manager.slots:
+                slot.close()
+            CONTROL.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

@@ -1,22 +1,28 @@
 [Unit]
-Description=Aimili VPNGate Minimal
+Description=RIVPN VPNGate supervisor
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+User=aimili-core
+Group=aimili-core
+RuntimeDirectory=aimili-vpngate-minimal
+RuntimeDirectoryMode=0750
 WorkingDirectory=/opt/aimili-vpngate-minimal
-ExecStart=/usr/bin/python3 /opt/aimili-vpngate-minimal/aimili_minimal.py
+EnvironmentFile=/etc/aimili-vpngate-minimal/instance.env
+Environment=CONTROL_SOCKET=/run/aimili-vpngate-minimal/control.sock
+ExecStart=/usr/bin/python3 -B /opt/aimili-vpngate-minimal/aimili_minimal.py
 Restart=always
 RestartSec=5
-Environment=PREFERRED_COUNTRY=日本
-Environment=PREFERRED_IP_TYPE=residential
-Environment=PREFERRED_QUALITY=normal
-Environment=PROXY_HOST=127.0.0.1
-Environment=PROXY_PORT=7928
-Environment=TUN_DEVICE=tun0
-Environment=ROUTE_TABLE_ID=100
-Environment=DATA_DIR=/opt/aimili-minimal-data
+UMask=0077
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+NoNewPrivileges=yes
+ProtectHome=true
+PrivateTmp=true
+ProtectSystem=full
+MemoryMax=170M
+TasksMax=160
 
 [Install]
 WantedBy=multi-user.target

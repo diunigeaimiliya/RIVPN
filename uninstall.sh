@@ -1,24 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
+[[ $EUID = 0 ]] || { echo "Run as root" >&2; exit 1; }
+cd /opt/aimili-vpngate-minimal
+exec 9>/run/aimili-install.lock
+flock -n 9 || { echo "Installation in progress" >&2; exit 1; }
+python3 -B - <<'PY'
+import deploy
 
-SERVICE_NAME=${SERVICE_NAME:-aimili-vpngate-minimal}
-DATA_DIR=${DATA_DIR:-/opt/aimili-minimal-data}
-REPO_DIR=${REPO_DIR:-/opt/aimili-vpngate-minimal}
-XRAY_CONFIG=${XRAY_CONFIG:-/usr/local/etc/xray/config.json}
-
-if [[ $EUID -ne 0 ]]; then
-  echo "Please run as root"
-  exit 1
-fi
-
-systemctl disable --now ${SERVICE_NAME} 2>/dev/null || true
-rm -f /etc/systemd/system/${SERVICE_NAME}.service
-systemctl daemon-reload
-
-rm -rf "${DATA_DIR}"
-rm -rf "${REPO_DIR}"
-
-echo "Removed ${SERVICE_NAME}"
-echo "Repository dir removed: ${REPO_DIR}"
-echo "Data dir removed: ${DATA_DIR}"
-echo "Note: xray service and ${XRAY_CONFIG} were left intact on purpose."
+deploy.check_paths()
+for name in reversed(deploy.SERVICES):
+    if (deploy.UNITS / name).is_file():
+        deploy.run("systemctl", "disable", "--now", name)
+renew = deploy.UNITS / "aimili-renew.service"
+if renew.is_file():
+    deploy.run("systemctl", "stop", renew.name)
+for unit in deploy.TEMPLATES:
+    (deploy.UNITS / unit).unlink(missing_ok=True)
+deploy.run("systemctl", "daemon-reload")
+print("RIVPN services removed. Application files, data and credentials retained for reinstallation.")
+PY

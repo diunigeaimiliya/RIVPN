@@ -1,59 +1,31 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SERVICE_NAME=${SERVICE_NAME:-aimili-vpngate-minimal}
-DATA_DIR=${DATA_DIR:-/opt/aimili-minimal-data}
-TUN_DEVICE=${TUN_DEVICE:-tun0}
-VLESS_FILE=${VLESS_FILE:-/root/aimili-vless-${TUN_DEVICE}.txt}
-STATE_FILE="${DATA_DIR}/state.json"
-NODES_FILE="${DATA_DIR}/nodes.json"
-
-print_section() {
-  echo
-  echo "==== $1 ===="
-}
-
-print_section "Service Status"
-systemctl --no-pager --full status ${SERVICE_NAME} | sed -n '1,20p' || true
-
-print_section "Current State"
-if [[ -f "$STATE_FILE" ]]; then
-  python3 - <<PY
+[[ $EUID = 0 ]] || { echo "Run as root" >&2; exit 1; }
+cd /opt/aimili-vpngate-minimal
+python3 -B - <<'PY'
 import json
+import sys
+import time
 from pathlib import Path
-state=json.loads(Path('$STATE_FILE').read_text(encoding='utf-8'))
-for k in ['active_openvpn_node_id','last_check_message','proxy_ok','proxy_ip','proxy_latency_ms']:
-    print(f"{k}: {state.get(k)}")
+
+import deploy
+
+try:
+    cfg = deploy.existing_settings()
+    print(f"RIVPN v{deploy.VERSION} · {cfg['PREFERRED_COUNTRY']}")
+    for unit in deploy.SERVICES:
+        print(f"{unit:<33} {deploy.output('systemctl', 'show', '-p', 'ActiveState', '--value', unit)}")
+    if not deploy.healthy_stack(cfg):
+        sys.exit("Unhealthy services, control socket, HTTPS or Hysteria 2 listener")
+    state = json.loads((Path(cfg["DATA_DIR"]) / "state.json").read_text())
+    print(f"Dashboard https://{cfg['SERVER_IP']}:{cfg['PANEL_PORT']}/")
+    print(f"Hysteria 2 UDP/{cfg['HY2_PORT']}")
+    print("Message", state.get("last_check_message"))
+    age = int(time.time()) - (state.get("checked_at") or 0)
+    if not state.get("proxy_ok") or not 0 <= age < 120:
+        sys.exit("No recent verified exit")
+    print(f"Exit {state['proxy_ip']} · {state['exit_country']} · {state['proxy_latency_ms']} ms · {age}s ago")
+except (OSError, ValueError, KeyError) as exc:
+    sys.exit(f"Could not check the installed instance: {exc}")
 PY
-else
-  echo "state file not found: $STATE_FILE"
-fi
-
-print_section "Active Node Details"
-if [[ -f "$STATE_FILE" && -f "$NODES_FILE" ]]; then
-  python3 - <<PY
-import json
-from pathlib import Path
-state=json.loads(Path('$STATE_FILE').read_text(encoding='utf-8'))
-nodes=json.loads(Path('$NODES_FILE').read_text(encoding='utf-8'))
-active=state.get('active_openvpn_node_id')
-node=next((n for n in nodes if n.get('id')==active), None)
-if not node:
-    print('active node metadata not found')
-else:
-    for k in ['id','country','location','quality','ip_type','latency_ms','score','remote_host','remote_port']:
-        print(f"{k}: {node.get(k)}")
-PY
-else
-  echo "node metadata not found"
-fi
-
-print_section "Ports"
-ss -ltnp | grep -E ':7928|:7938|:2053|:2054|:8787|:8788' || true
-
-print_section "Saved VLESS Link"
-if [[ -f "$VLESS_FILE" ]]; then
-  cat "$VLESS_FILE"
-else
-  echo "saved link file not found: $VLESS_FILE"
-fi

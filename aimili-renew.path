@@ -1,0 +1,6 @@
+[Path]
+PathChanged=CERT_PATH.crt
+PathChanged=CERT_PATH.key
+
+[Install]
+WantedBy=multi-user.target

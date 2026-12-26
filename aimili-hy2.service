@@ -1,0 +1,19 @@
+[Unit]
+Description=RIVPN Hysteria 2
+After=network-online.target aimili-vpngate-minimal.service aimili-tls.service
+Wants=aimili-vpngate-minimal.service aimili-tls.service
+
+[Service]
+DynamicUser=yes
+LoadCredential=cert.pem:CERT_PATH.crt
+LoadCredential=key.pem:CERT_PATH.key
+LoadCredential=hy2.json:/etc/aimili-vpngate-minimal/hy2.json
+ExecStart=/opt/aimili-vpngate-minimal/bin/hysteria server -c %d/hy2.json --disable-update-check -l warn
+Restart=always
+RestartSec=5
+ProtectHome=true
+PrivateDevices=true
+MemoryMax=145M
+
+[Install]
+WantedBy=multi-user.target
