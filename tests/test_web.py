@@ -159,6 +159,47 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(self.request("/api/status")[0], 503)
 
     @patch("web.control")
+    def test_settings_validate_and_require_session_and_revision(self, control):
+        options = {
+            "country": "all", "network": "business", "strategy": "speed", "check_seconds": 55,
+            "refresh_minutes": 10, "min_mbps": 5, "max_sessions": 12, "remark": "我的出口",
+        }
+        data = {"settings": options, "revision": "0123456789abcdef"}
+        self.assertEqual(self.request("/api/settings", data)[0], 401)
+        self.login()
+        self.assertEqual(self.request("/api/settings", data, Origin="https://other.invalid")[0], 403)
+        self.assertEqual(self.request("/api/settings", {"settings": options})[0], 400)
+        for change in (
+            {"country": "Japan"}, {"network": "unused"}, {"strategy": []}, {"remark": "line\nbreak"},
+            {"check_seconds": True}, {"check_seconds": 301}, {"refresh_minutes": 4}, {"min_mbps": -1},
+            {"max_sessions": 5.2}, {"remark": "a" * 65}, {"PROXY_PORT": 1},
+        ):
+            with self.subTest(change=change):
+                self.assertEqual(self.request("/api/settings", dict(data, settings=options | change))[0], 400)
+        self.assertEqual(self.request("/api/action", {"action": "inspect"})[0], 400)
+        self.assertEqual(self.request("/api/action", {"action": "settings"})[0], 400)
+        control.assert_not_called()
+        control.return_value = {"ok": True, "action_id": "job1"}
+        self.assertEqual(self.request("/api/settings", data)[0], 200)
+        control.assert_called_once_with(self.socket_path, {
+            "action": "settings", "if_revision": data["revision"], "settings": options,
+        })
+        control.return_value = {"error": "设置已更新"}
+        self.assertEqual(self.request("/api/settings", data)[0], 409)
+
+    @patch("web.control")
+    def test_remark_changes_only_link_fragment(self, control):
+        self.login()
+        link = "hysteria2://example@192.0.2.1:9990/?insecure=0"
+        path = self.root / "hy2.txt"
+        path.write_text(link + "#old")
+        control.return_value = {"remark": "a #&/"}
+        self.assertEqual(self.request("/api/link")[1]["link"], link + "#a%20%23%26%2F")
+        self.assertEqual(path.read_text(), link + "#old")
+        control.return_value = {"remark": ""}
+        self.assertEqual(self.request("/api/link")[1]["link"], link + "#old")
+
+    @patch("web.control")
     def test_status_validator_still_requires_login_and_uses_core_revision(self, control):
         self.login()
         revision = "1234567890abcdef"

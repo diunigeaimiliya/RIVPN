@@ -36,6 +36,7 @@ PROGRAM = (
     "VERSION", "LICENSE", "THIRD_PARTY.md", "docs/operations.md", "Caddyfile", *TEMPLATES,
     "install.sh", "check.sh", "uninstall.sh", "deploy.py", "entry.py", "share_link.py",
     "aimili_minimal.py", "proxy.py", "tunnel.py", "catalog.py", "registry.py", "web.py",
+    "preferences.py", "quality.py",
     "web/index.html", "web/app.css", "web/app.js", "web/fuji.webp",
     "web/icons.svg", "web/logo.svg", "web/qr.js",
 )
@@ -90,8 +91,8 @@ def existing_settings():
 
 def arguments(argv):
     parser = argparse.ArgumentParser(prog="bash install.sh", description=f"RIVPN v{VERSION} · Hysteria 2")
-    parser.add_argument("preset", nargs="?", help="jp (default) or kr")
-    parser.add_argument("--country", help="VPNGate country name, jp or kr")
+    parser.add_argument("preset", nargs="?", help="all (default) or a two-letter country code")
+    parser.add_argument("--country", help="initial automatic selection region, e.g. all, jp, kr, us")
     parser.add_argument("--server", help="public IPv4 for Let's Encrypt HTTP-01 (TCP/80)")
     parser.add_argument("--port", "--hy2-port", dest="port", help="Hysteria 2 UDP port (9990)")
     parser.add_argument("--panel-port", help="dashboard HTTPS port (9988)")
@@ -126,7 +127,9 @@ def settings(args, old):
             return flag
         return os.getenv(key, old.get(key, default))
 
-    country = value(args.country or args.preset, "PREFERRED_COUNTRY", "日本")
+    country = value(args.country or args.preset, "PREFERRED_COUNTRY", "全球")
+    if country.lower() in ("all", "global"):
+        country = "全球"
     if country.lower() in ("jp", "japan"):
         country = "日本"
     if country.lower() in ("kr", "korea", "南韩"):
@@ -518,7 +521,8 @@ def wait_exit(cfg, started, timeout):
             if not isinstance(state, dict):
                 raise TypeError("Invalid state")
             checked = state.get("checked_at") or 0
-            if state.get("proxy_ok") and started <= checked and 0 <= time.time() - checked < 90:
+            max_age = max(90, state.get("settings", {}).get("check_seconds", 30) + 45)
+            if state.get("proxy_ok") and started <= checked and 0 <= time.time() - checked < max_age:
                 print(f"Verified exit {state['proxy_ip']} · {state['proxy_latency_ms']} ms")
                 return True
             if state.get("busy") == "switch":

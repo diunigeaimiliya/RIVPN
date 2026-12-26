@@ -23,14 +23,15 @@ import zlib
 from pathlib import Path
 
 import catalog
+import preferences
 import proxy
+import quality
 import registry
 from tunnel import Tunnel
 
 logger = logging.getLogger("aimili")
-PREFERRED_COUNTRY = os.getenv("PREFERRED_COUNTRY", "日本")
-PREFERRED_IP_TYPE = os.getenv("PREFERRED_IP_TYPE", "residential")
-PREFERRED_QUALITY = os.getenv("PREFERRED_QUALITY", "normal")
+PREFERRED_COUNTRY = os.getenv("PREFERRED_COUNTRY", "全球")
+PREFERRED_IP_TYPE = os.getenv("PREFERRED_IP_TYPE", "all")
 PROXY_HOST = os.getenv("PROXY_HOST", "127.0.0.1")
 PROXY_PORT = int(os.getenv("PROXY_PORT", "7928"))
 TUN_DEVICE = os.getenv("TUN_DEVICE", "tun0")
@@ -79,9 +80,15 @@ def atomic_write(name: str, contents: str) -> None:
             temp.unlink(missing_ok=True)
 
 
-def preferred(node: dict) -> bool:
-    return (node["country"] == PREFERRED_COUNTRY and node["ip_type"] == PREFERRED_IP_TYPE
-            and node["quality"] == PREFERRED_QUALITY)
+def read_preferences() -> dict:
+    try:
+        raw = (DATA_DIR / "preferences.json").read_text(encoding="utf-8")
+        return preferences.validate(json.loads(raw))
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, RecursionError):
+        logger.warning("Cannot load dashboard preferences, using installation defaults")
+    return preferences.defaults(PREFERRED_COUNTRY, PREFERRED_IP_TYPE, INTERVAL, REFRESH)
 
 
 def recovery_candidate() -> dict | None:
@@ -98,7 +105,7 @@ def recovery_candidate() -> dict | None:
         if not 0 <= time.time() - cached["verified_at"] < RECOVERY_TTL:
             return None
         node = catalog.validated_candidate(cached["node"])
-        if node["id"] == cached["node"]["id"] and preferred(node):
+        if node["id"] == cached["node"]["id"]:
             return node
     except (OSError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
         pass
@@ -117,11 +124,11 @@ class Control(socketserver.StreamRequestHandler):
 
     def handle(self):
         try:
-            request = json.loads(self.rfile.readline(512))
+            request = json.loads(self.rfile.readline(4097))
             response = self.server.manager.request(
-                request["action"], request.get("id", ""), request.get("if_revision")
+                request["action"], request.get("id", ""), request.get("if_revision"), request.get("settings")
             )
-            self.wfile.write(json.dumps(response, separators=(",", ":")).encode() + b"\n")
+            self.wfile.write(json.dumps(response, ensure_ascii=False, separators=(",", ":")).encode() + b"\n")
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             return
 
@@ -134,7 +141,14 @@ class Manager:
                       Tunnel(TUN_DEVICE + "b", ROUTE_TABLE_ID + 10000, DATA_DIR, self.tunnel_exited)]
         self.tunnel = None
         self.active = None
+        self.settings = read_preferences()
+        self.lookup = quality.Lookup(DATA_DIR / "quality.json")
+        self.evidence = self.lookup.cached()
+        self.quality_worker = None
+        self.quality_due = True
         recovery = recovery_candidate()
+        if recovery and not self.preferred(recovery):
+            recovery = None
         self.nodes = [recovery] if recovery else []
         self.lock = threading.Lock()
         self.pending = None
@@ -150,7 +164,7 @@ class Manager:
         previous = read_state()
         self.last_good = recovery["id"] if recovery else previous.get("active_openvpn_node_id", "")
         self.state = {
-            "country": PREFERRED_COUNTRY, "ip_type": PREFERRED_IP_TYPE,
+            "settings": self.settings, "settings_revision": secrets.token_hex(8),
             "server": os.getenv("SERVER_IP", ""), "port": int(os.getenv("HY2_PORT", "9990")),
             "local_proxy": f"{PROXY_HOST}:{PROXY_PORT}", "busy": "", "target": "",
             "action_id": "", "last_action": None, "refreshing": False,
@@ -164,11 +178,20 @@ class Manager:
             self.state["last_action"] = {"id": pending, "ok": False, "message": "服务已重启，请重新操作"}
         self.publish()
 
+    def evidence_for(self, node):
+        row = self.evidence.get(node["ip"])
+        if row and 0 <= time.time() - row["quality_at"] < quality.DAY:
+            return row
+        return {}
+
+    def preferred(self, node):
+        return preferences.matches(self.settings, node, self.evidence_for(node))
+
     def tunnel_exited(self, process) -> None:
         # A terminated child should wake the manager before the next health check.
         self.commands.put(("exit", None, process))
 
-    def request(self, action: str, node_id: str = "", if_revision: str | None = None) -> dict:
+    def request(self, action: str, node_id: str = "", if_revision: str | None = None, settings=None) -> dict:
         """Queue one user action. Status reflects the accepted request immediately."""
         with self.lock:
             if action == "status":
@@ -178,16 +201,25 @@ class Manager:
                     name, target, ticket = self.pending
                     return dict(self.snapshot, busy=name, target=target, action_id=ticket, revision=self.revision)
                 return dict(self.snapshot, revision=self.revision)
-            if action not in ("check", "refresh", "auto", "switch"):
+            if action == "remark":
+                return {"remark": self.snapshot["settings"]["remark"]}
+            if action not in ("check", "refresh", "auto", "switch", "settings", "reselect", "inspect"):
                 return {"error": "操作无效"}
-            if action == "switch" and node_id not in self.snapshot["eligible"]:
+            if action in ("switch", "inspect") and not any(n["id"] == node_id for n in self.snapshot["nodes"]):
                 return {"error": "节点已更新，请重新选择"}
+            if action == "settings":
+                if if_revision != self.snapshot["settings_revision"]:
+                    return {"error": "设置已在其他窗口更新，请刷新后重试"}
+                try:
+                    settings = preferences.validate(settings)
+                except ValueError as exc:
+                    return {"error": str(exc)}
             if self.pending or self.snapshot["busy"]:
                 return {"error": "已有任务运行中，请稍后重试"}
             ticket = secrets.token_hex(8)
             self.pending = (action, node_id, ticket)
             self.revision = secrets.token_hex(8)
-            self.commands.put(self.pending)
+            self.commands.put((action, settings if action == "settings" else node_id, ticket))
             return {"ok": True, "action_id": ticket}
 
     def _save(self, name, data):
@@ -201,6 +233,10 @@ class Manager:
 
     def publish(self, message="", level="info", **updates):
         self.state.update(updates)
+        region = self.settings["country"]
+        fallback = "全球" if region == "all" else catalog.COUNTRIES.get(region, region)
+        self.state["country"] = self.active["country"] if self.active else fallback
+        self.state["ip_type"] = self.settings["network"]
         if message:
             logger.info("%s", message)
             self.state["last_check_message"] = message
@@ -211,9 +247,14 @@ class Manager:
         for node in self.nodes:
             item = {key: value for key, value in node.items() if key != "config_text"}
             item["active"] = node is self.active
+            if item.get("ip_type") == "residential":
+                item["ip_type"] = "ordinary"
+            item.update(self.evidence_for(node))
             registry.annotate(item, allocations)
+            if item.get("network_country") and item["network_country"] != item["country_code"]:
+                item["nativeness"] = "mismatch"
             public.append(item)
-        eligible = [n["id"] for n in self.nodes if preferred(n)]
+        eligible = [n["id"] for n in self.nodes if self.preferred(n)]
         self._save("nodes.json", public)
         self._save("state.json", self.state.copy())
         with self.lock:
@@ -225,17 +266,39 @@ class Manager:
     def _fetch_registry(self):
         # This optional report must never hold up directory updates or tunnel checks.
         try:
-            table, lifetime = registry.load(DATA_DIR / "apnic.gz")
+            table, lifetime = registry.load(DATA_DIR / "rir.gz")
         except (OSError, EOFError, ValueError, http.client.HTTPException, zlib.error) as exc:
-            logger.warning("APNIC report unavailable (%s)", type(exc).__name__)
+            logger.warning("NRO report unavailable (%s)", type(exc).__name__)
             table, lifetime = None, 1800
         self.commands.put(("registry", table, time.monotonic() + lifetime))
+
+    def _fetch_quality(self, ips):
+        try:
+            self.lookup.update(ips)
+        finally:
+            self.commands.put(("quality", None, None))
+
+    def refresh_quality(self):
+        if not self.quality_due or not self.nodes or (self.quality_worker and self.quality_worker.is_alive()):
+            return
+        self.quality_due = False
+        # Check the exit first, then spread the limited anonymous quota across countries.
+        ordered = sorted(self.nodes, key=lambda n: (
+            n is not self.active, n["country_code"] != self.settings["country"],
+            n.get("ip_type") not in ("residential", "ordinary"), -n["score"],
+        ))
+        first = {}
+        for node in ordered:
+            first.setdefault(node["country_code"], node["ip"])
+        ips = list(first.values()) + [node["ip"] for node in ordered]
+        self.quality_worker = threading.Thread(target=self._fetch_quality, args=(ips,), name="quality", daemon=True)
+        self.quality_worker.start()
 
     def _fetch(self, deadline, active_ip=""):
         # Network access never takes the supervisor lock or changes live nodes.
         extra = {"ip": active_ip} if active_ip else {}
         try:
-            nodes = catalog.fetch_candidates(country=PREFERRED_COUNTRY)
+            nodes = catalog.fetch_candidates(country=None)
             if time.monotonic() >= deadline:
                 raise TimeoutError("Directory timeout")
             # A connected relay can leave the public list without disconnecting.
@@ -275,16 +338,13 @@ class Manager:
     def finish_refresh(self, result):
         self.state.update(refreshing=False, busy="", target="")
         nodes, extra = result or ([], {})
-        labelled = any(node.get("ip_type") for node in nodes)
-        # A valid directory with zero selectable nodes is still useful for inspection.
-        # Keep the last labelled snapshot during a complete IP service outage.
-        if nodes and (labelled or not any(node.get("ip_type") for node in self.nodes)):
+        if nodes:
             self.merge_directory(nodes, extra)
-        if labelled:
-            count = sum(preferred(n) for n in self.nodes)
-            message = f"节点库已更新，{count} 个符合筛选条件"
+            self.quality_due = True
+            count = sum(self.preferred(n) for n in self.nodes)
+            message = f"全球节点池已更新，共 {len(self.nodes)} 个节点，{count} 个符合偏好"
             self.state["refreshed_at"] = int(time.time())
-            self.refresh_at = time.monotonic() + (REFRESH if count else min(REFRESH, 300))
+            self.refresh_at = time.monotonic() + self.settings["refresh_minutes"] * 60
             self.backoff = 30
             if not self.active:
                 self.check_at = 0
@@ -295,7 +355,7 @@ class Manager:
             self.backoff = min(300, self.backoff * 2)
             level = "warn"
         if self.state["action_id"]:
-            self.finish_action(labelled, message, level)
+            self.finish_action(bool(nodes), message, level)
         else:
             self.publish(message, level)
 
@@ -308,6 +368,7 @@ class Manager:
                     probe_status=old.get("probe_status", "not_checked"),
                     latency_ms=old.get("latency_ms", 0),
                     failed_at=old.get("failed_at", 0),
+                    probed_at=old.get("probed_at", 0),
                 )
         # A healthy public relay can rotate off the directory between updates.
         if self.active:
@@ -320,12 +381,12 @@ class Manager:
                 if extra and self.active["ip"] == extra["ip"]:
                     self.active.update(extra)
                 nodes = [self.active] + nodes
-        nodes.sort(key=lambda n: (not preferred(n), -n["score"]))
+        nodes.sort(key=lambda n: (not self.preferred(n), preferences.rank(self.settings["strategy"], n)))
         self.nodes = nodes
 
     def record(self, result: dict, message=""):
         now = int(time.time())
-        self.active.update(probe_status="available", latency_ms=result["proxy_latency_ms"], failed_at=0)
+        self.active.update(probe_status="available", probed_at=now, latency_ms=result["proxy_latency_ms"], failed_at=0)
         point = [now, result["proxy_latency_ms"]]
         self.publish(message, "success", **result, proxy_ok=True, checked_at=now,
                      history=(self.state["history"] + [point])[-240:])
@@ -337,14 +398,11 @@ class Manager:
             except OSError as exc:
                 logger.warning("Cannot save recovery profile: %s", exc)
 
-    def switch(self, node: dict, mode: str) -> bool:
-        if node is self.active:
-            self.state["mode"] = mode
-            return self.check(True)
+    def trial(self, node: dict):
+        """Return ownership of a verified spare tunnel, or close it on every failure."""
         slot = next((s for s in self.slots if s is not self.tunnel and s.available()), None)
         if not slot:
             raise RuntimeError("Both tunnel devices or routing tables are in use")
-        self.publish(f"正在验证 {node['ip']}", busy="switch", target=node["id"])
         try:
             slot.start(node["config_text"])
             test = proxy.start_proxy(PROXY_HOST, 0, slot.device)
@@ -357,38 +415,57 @@ class Manager:
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             slot.close()
             logger.warning("Candidate failed: %s", exc)
-            node.update(probe_status="unavailable", latency_ms=0, failed_at=time.time())
+            now = time.time()
+            node.update(probe_status="unavailable", latency_ms=0, failed_at=now, probed_at=int(now))
             self.publish(f"{node['ip']} 连接或出口验证失败", "warn")
-            return False
+            return None
         except Exception:
             slot.close()
             raise
+        return slot, result
+
+    def switch(self, node: dict, mode: str) -> bool:
+        if node is self.active:
+            self.state["mode"] = mode
+            return self.check(True)
+        self.publish(f"正在验证 {node['ip']}", busy="switch", target=node["id"])
+        verified = self.trial(node)
+        if not verified:
+            return False
+        slot, result = verified
 
         previous = self.tunnel
         self.gateway.device = slot.device
         self.active, self.tunnel = node, slot
         self.attempts = 0
         self.last_good = node["id"]
+        self.quality_due = True
         self.state.update(active_openvpn_node_id=node["id"], mode=mode, connected_at=int(time.time()))
         if previous:
             previous.close()
         self.record(result, f"已连接 {node['ip']}，HTTPS 出口验证通过")
         return True
 
+    def ranked_candidates(self, automatic=True):
+        now = time.time()
+        interval = self.settings["check_seconds"]
+        strategy = self.settings["strategy"]
+        candidates = [
+            node for node in self.nodes
+            if self.preferred(node) and node is not self.active and node.get("failed_at", 0) <= now - interval
+        ]
+        return sorted(candidates, key=lambda n: (
+            n.get("failed_at", 0), automatic and n["id"] != self.last_good, preferences.rank(strategy, n)
+        ))
+
     def select(self) -> bool:
         # Try one candidate per iteration so pending directory results and
         # control requests can be handled between OpenVPN handshakes.
-        now = time.time()
-        candidates = [
-            node for node in self.nodes
-            if preferred(node) and node is not self.active and node.get("failed_at", 0) <= now - INTERVAL
-        ]
+        candidates = self.ranked_candidates()
         if not candidates:
             self.attempts = 0
             return False
-        node = min(candidates, key=lambda n: (n.get("failed_at", 0), n["id"] != self.last_good,
-                                              n["proto"] != "udp", -n["score"]))
-        if self.switch(node, "auto"):
+        if self.switch(candidates[0], "auto"):
             return True
         self.attempts += 1
         if self.attempts >= BATCH or len(candidates) == 1:
@@ -414,7 +491,7 @@ class Manager:
             return True
         self.gateway.device = None
         self.tunnel.close()
-        self.active.update(probe_status="unavailable", latency_ms=0, failed_at=time.time())
+        self.active.update(probe_status="unavailable", latency_ms=0, failed_at=time.time(), probed_at=int(time.time()))
         self.active = self.tunnel = None
         now = int(time.time())
         self.publish("当前出口不可用，正在自动重选", "warn", proxy_ok=False, proxy_ip="",
@@ -427,15 +504,75 @@ class Manager:
         result = {"id": self.state["action_id"], "ok": ok, "message": message}
         self.publish(message if level else "", level, busy="", target="", action_id="", last_action=result)
 
+    def save_preferences(self, settings: dict):
+        try:
+            atomic_write("preferences.json", json.dumps(settings, ensure_ascii=False))
+        except OSError:
+            self.finish_action(False, "设置保存失败，请检查数据目录权限和磁盘空间", "warn")
+            return
+        self.settings = settings
+        self.state.update(settings=settings, settings_revision=secrets.token_hex(8))
+        now = time.monotonic()
+        if not self.state["refreshing"] and self.state["refreshed_at"]:
+            age = max(0, time.time() - self.state["refreshed_at"])
+            self.refresh_at = now + max(0, settings["refresh_minutes"] * 60 - age)
+        self.check_at = min(self.check_at, now + settings["check_seconds"]) if self.active else 0
+        self.quality_due = True
+        self.finish_action(True, "偏好已保存，自动选点时生效", "success")
+
+    def inspect(self, node: dict):
+        """Test the selected route in isolation. Only switch() promotes a trial tunnel."""
+        try:
+            self.evidence = self.lookup.update([node["ip"]], manual=True)
+            label = "网络类型已更新" if self.evidence_for(node).get("network_type") else "未返回网络类型"
+        except ValueError as exc:
+            label = str(exc)
+        self.publish(f"正在实测 {node['ip']} 的 HTTPS 出口")
+        if node is self.active:
+            ok = self.check(True)
+        else:
+            verified = self.trial(node)
+            ok = bool(verified)
+            if verified:
+                slot, result = verified
+                slot.close()
+                node.update(probe_status="available", probed_at=int(time.time()),
+                            latency_ms=result["proxy_latency_ms"], failed_at=0)
+        outcome = "出口核验通过" if ok else "出口核验失败"
+        self.finish_action(ok, f"{node['ip']} {outcome}，{label}", "success" if ok else "warn")
+        if not self.active:
+            self.check_at = 0
+
+    def reselect(self):
+        candidates = self.ranked_candidates(automatic=False)
+        if not candidates:
+            self.finish_action(False, "暂无其他符合当前偏好的候选节点", "warn")
+            return
+        for node in candidates[:3]:
+            if self.switch(node, "auto"):
+                self.check_at = time.monotonic() + self.settings["check_seconds"]
+                self.finish_action(True, self.state["last_check_message"])
+                return
+        self.finish_action(False, "本轮候选均未通过出口验证", "warn")
+
     def handle_action(self, action: str, node_id: str, ticket: str):
-        self.publish(busy=action, target=node_id, action_id=ticket)
+        self.publish(busy=action, target=node_id if isinstance(node_id, str) else "", action_id=ticket)
+        if action == "settings":
+            self.save_preferences(node_id)
+            return
+        if action == "reselect":
+            self.reselect()
+            return
         if action == "refresh":
             self.refresh()
             return
-        if action == "switch":
-            node = next((n for n in self.nodes if n["id"] == node_id and preferred(n)), None)
+        if action in ("switch", "inspect"):
+            node = next((n for n in self.nodes if n["id"] == node_id), None)
             if not node:
                 self.finish_action(False, "节点已下线，请重新选择", "warn")
+                return
+            if action == "inspect":
+                self.inspect(node)
                 return
             ok = self.switch(node, "manual")
         elif action == "check":
@@ -450,7 +587,7 @@ class Manager:
         if not self.active:
             self.check_at = 0
         elif ok and action != "auto":
-            self.check_at = time.monotonic() + INTERVAL
+            self.check_at = time.monotonic() + self.settings["check_seconds"]
 
     def step(self):
         delay = max(0, min(self.refresh_at, self.check_at) - time.monotonic())
@@ -465,6 +602,13 @@ class Manager:
             self.allocations = payload
             self.registry_at = ticket
             self.publish()
+        elif action == "quality":
+            current = self.lookup.cached()
+            if current != self.evidence:
+                self.evidence = current
+                if not self.active:
+                    self.check_at = 0
+                self.publish()
         elif action == "exit":
             # A staging probe or previous tunnel may exit after a handoff.
             if self.tunnel and self.tunnel.process is ticket:
@@ -493,7 +637,7 @@ class Manager:
             if self.pending and not self.state["action_id"]:
                 return
             self.select()
-        self.check_at = time.monotonic() + (0 if self.attempts else INTERVAL)
+        self.check_at = time.monotonic() + (0 if self.attempts else self.settings["check_seconds"])
         busy = "refresh" if self.state["refreshing"] and (not self.nodes or self.state["action_id"]) else ""
         if self.state["busy"] != busy or self.state["target"]:
             self.publish(busy=busy, target="")
@@ -504,13 +648,14 @@ class Manager:
                 if time.monotonic() >= self.registry_at:
                     self.allocations = None
                     self.registry_at = time.monotonic() + 1800
-                    threading.Thread(target=self._fetch_registry, name="apnic", daemon=True).start()
+                    threading.Thread(target=self._fetch_registry, name="rir", daemon=True).start()
                     self.registry_at = float("inf")  # The worker queues its next refresh time.
+                self.refresh_quality()
                 self.step()
             except Exception:
                 logger.exception("Supervisor error")
                 self.publish("运行异常，稍后重试", "warn", busy="", target="")
-                self.check_at = time.monotonic() + INTERVAL
+                self.check_at = time.monotonic() + self.settings["check_seconds"]
 
 
 def main():
@@ -532,6 +677,7 @@ def main():
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
         gateway = proxy.start_proxy(PROXY_HOST, PROXY_PORT, None)
         manager = Manager(gateway)
+        os.environ.pop("PROXYCHECK_API_KEY", None)
         CONTROL.unlink(missing_ok=True)
         try:
             with socketserver.UnixStreamServer(str(CONTROL), Control) as control:

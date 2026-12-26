@@ -10,6 +10,7 @@ RuntimeDirectory=aimili-vpngate-minimal
 RuntimeDirectoryMode=0750
 WorkingDirectory=/opt/aimili-vpngate-minimal
 EnvironmentFile=/etc/aimili-vpngate-minimal/instance.env
+EnvironmentFile=-/etc/aimili-vpngate-minimal/proxycheck.env
 Environment=CONTROL_SOCKET=/run/aimili-vpngate-minimal/control.sock
 ExecStart=/usr/bin/python3 -B /opt/aimili-vpngate-minimal/aimili_minimal.py
 Restart=always

@@ -243,7 +243,7 @@ def _lookup(ips: list[str], now: float) -> dict[str, dict[str, Any]]:
         elif item["hosting"]:
             ip_type, quality = "hosting", "datacenter"
         else:
-            ip_type, quality = "residential", "normal"
+            ip_type, quality = "ordinary", "normal"
         country, region, city, isp = (item.get(key) or "" for key in ("country", "regionName", "city", "isp"))
         if not all(isinstance(field, str) and len(field) <= 160 for field in (country, region, city, isp)):
             continue

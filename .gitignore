@@ -15,8 +15,12 @@ node_modules/
 *.crt
 password
 instance.env
+proxycheck.env
 ip_cache.json
 apnic.gz
+rir.gz
+quality.json
+preferences.json
 nodes.json
 state.json
 last_good.json

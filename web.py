@@ -15,6 +15,9 @@ from collections import deque
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import quote
+
+import preferences
 
 STATIC_DIR = Path(__file__).resolve().with_name("web")
 try:
@@ -97,7 +100,7 @@ def control(path: str, request: dict) -> dict:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(5)
             client.connect(path)
-            client.sendall(json.dumps(request).encode() + b"\n")
+            client.sendall(json.dumps(request, ensure_ascii=False).encode() + b"\n")
             with client.makefile("rb") as stream:
                 line = stream.readline(MAX_REPLY + 1)
         if len(line) > MAX_REPLY or not line.endswith(b"\n"):
@@ -245,16 +248,35 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError()
             except (OSError, ValueError):
                 raise RequestError(503, "客户端链接暂不可用") from None
+            try:
+                remark = control(self.server.control_socket, {"action": "remark"}).get("remark")
+            except RequestError:
+                remark = ""
+            if remark:
+                link = link.partition("#")[0] + "#" + quote(remark, safe="")
             self.json({"link": link})
             return
         if self.command == "GET" and path == "/api/status":
             return self.status()
-        if post and path == "/api/action":
+        if post and path == "/api/settings":
+            data = self.read_body()
+            if set(data) != {"settings", "revision"} or not isinstance(data["revision"], str):
+                raise RequestError(400, "缺少设置或版本信息")
+            if not re.fullmatch("[0-9a-f]{16}", data["revision"]):
+                raise RequestError(400, "设置版本无效")
+            try:
+                settings = preferences.validate(data["settings"])
+            except ValueError as exc:
+                raise RequestError(400, str(exc)) from None
+            request = {"action": "settings", "if_revision": data["revision"], "settings": settings}
+        elif post and path == "/api/action":
             request = self.read_body()
             action = request.get("action")
-            if action not in ("refresh", "check", "auto", "switch") or request.keys() - {"action", "id"}:
+            if action not in ("refresh", "check", "auto", "switch", "inspect", "reselect"):
                 raise RequestError(400, "操作无效")
-            if action == "switch" or "id" in request:
+            if request.keys() - {"action", "id"}:
+                raise RequestError(400, "操作参数无效")
+            if action in ("switch", "inspect") or "id" in request:
                 node_id = request.get("id")
                 if not isinstance(node_id, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}", node_id):
                     raise RequestError(400, "节点编号无效")

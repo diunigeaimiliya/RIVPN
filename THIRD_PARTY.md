@@ -60,4 +60,4 @@ The installer downloads Hysteria 2 v2.13.0 and Caddy v2.11.9 from their upstream
 
 ## External services
 
-The directory, labels and exit probes rely on external services. See the operations guide for data flow and caching. [Operations](docs/operations.md#选点与数据来源) · [VPNGate](https://www.vpngate.net/) · [ip-api](https://ip-api.com/) · [APNIC delegation reports](https://ftp.apnic.net/stats/apnic/) · [Cloudflare](https://www.cloudflare.com/) · [country.is](https://country.is/) · [ipify](https://www.ipify.org/) · [icanhazip](https://icanhazip.com/) · [Let's Encrypt](https://letsencrypt.org/)
+The directory, labels and exit probes rely on external services. See the operations guide for data flow and caching. [Operations](docs/operations.md#选点与数据来源) · [VPNGate](https://www.vpngate.net/) · [ip-api](https://ip-api.com/) · [NRO delegation reports](https://www.nro.net/about/rirs/statistics/) · [ProxyCheck](https://proxycheck.io/terms/) · [Cloudflare](https://www.cloudflare.com/) · [country.is](https://country.is/) · [ipify](https://www.ipify.org/) · [icanhazip](https://icanhazip.com/) · [Let's Encrypt](https://letsencrypt.org/)

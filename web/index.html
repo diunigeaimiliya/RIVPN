@@ -36,6 +36,7 @@
           <a href="#overview"><i data-icon="layout-grid"></i>概览</a>
           <a href="#nodes"><i data-icon="layers"></i>节点池</a>
           <a href="#logs"><i data-icon="square-terminal"></i>运行日志</a>
+          <a href="#settings"><i data-icon="sliders"></i>设置</a>
         </nav>
         <div class="tools">
           <span id="live" class="status" role="status">正在连接</span>
@@ -110,16 +111,22 @@
       <section id="nodes">
         <div class="heading" id="pool-heading">
           <h1>节点池</h1>
-          <button class="btn" data-action="auto"><i data-icon="sparkles"></i><span id="auto-label">自动选点</span></button>
+          <div class="actions">
+            <button class="btn" data-action="auto"><i data-icon="sparkles"></i><span id="auto-label">自动选点</span></button>
+            <button class="btn primary" data-action="reselect"><i data-icon="shuffle"></i>按偏好重选</button>
+          </div>
         </div>
         <article class="card pool">
           <div class="row pool-head">
-            <h2 id="pool-title">候选节点</h2>
-            <div id="scope" role="group" aria-label="节点范围" hidden>
-              <button id="candidates" aria-pressed="true">候选节点</button>
-              <button id="directory" aria-pressed="false">全部目录</button>
+            <div class="pool-scope">
+              <h2 id="pool-title">全球节点</h2>
+              <div id="scope" role="group" aria-label="节点范围" hidden>
+                <button id="directory" aria-pressed="true">全部目录</button>
+                <button id="candidates" aria-pressed="false">偏好候选</button>
+              </div>
+              <span id="count"></span>
             </div>
-            <span id="count"></span>
+            <select id="country-filter" aria-label="筛选国家或地区"></select>
             <div class="search"><i data-icon="search"></i><input id="query" type="search" placeholder="IP、类型、运营商、ASN" aria-label="搜索 IP、地区、类型、运营商或 ASN"></div>
             <select id="sort" aria-label="节点排序">
               <option value="active">当前优先</option>
@@ -154,6 +161,99 @@
         </div>
         <article class="card" id="events"></article>
       </section>
+      <section id="settings" hidden>
+        <div class="heading"><h1>设置</h1></div>
+        <form class="card" id="settings-form">
+          <div class="preference">
+            <div class="preference-title">
+              <h2><i data-icon="sliders"></i>自动选点</h2>
+              <p>保存后保留当前连接。按偏好重选时，先验证新出口再切换。</p>
+            </div>
+            <div class="fields">
+              <label>国家或地区<select name="country" required></select></label>
+              <label>网络类型
+                <select name="network" required>
+                  <option value="all">全部类型</option>
+                  <option value="residential">住宅</option>
+                  <option value="business">企业</option>
+                  <option value="mobile">移动</option>
+                  <option value="hosting">机房</option>
+                  <option value="proxy">代理</option>
+                </select>
+              </label>
+              <label>选点排序
+                <select name="strategy" required>
+                  <option value="balanced">综合优先</option>
+                  <option value="speed">公布带宽最高</option>
+                  <option value="sessions">会话数最少</option>
+                </select>
+              </label>
+              <label class="half">最低公布带宽
+                <span class="unit"><input name="min_mbps" type="number" min="0" max="10000" inputmode="numeric" required><span>Mbps</span></span>
+                <small>0–10,000，0 为不限</small>
+              </label>
+              <label class="half">最大会话数
+                <input name="max_sessions" type="number" min="0" max="100000" inputmode="numeric" required>
+                <small>0–100,000，0 为不限</small>
+              </label>
+              <div class="selection row">
+                <div>
+                  <span id="preference-count"></span>
+                  <small>住宅仅计入 ProxyCheck 明确标为住宅的 IP。</small>
+                </div>
+                <button class="btn" type="button" data-action="reselect"><i data-icon="shuffle"></i>按偏好重选</button>
+              </div>
+            </div>
+          </div>
+          <div class="preference">
+            <div class="preference-title">
+              <h2><i data-icon="clock-3"></i>检测与更新</h2>
+              <p>定期检测出口连通性，拉取 VPNGate 全球公开目录。</p>
+            </div>
+            <div class="fields">
+              <label class="half">健康检测间隔
+                <span class="unit"><input name="check_seconds" type="number" min="10" max="300" inputmode="numeric" required><span>秒</span></span>
+                <small>10–300 秒</small>
+              </label>
+              <label class="half">目录拉取间隔
+                <span class="unit"><input name="refresh_minutes" type="number" min="5" max="1440" inputmode="numeric" required><span>分钟</span></span>
+                <small>5–1,440 分钟</small>
+              </label>
+            </div>
+          </div>
+          <div class="preference">
+            <div class="preference-title">
+              <h2><i data-icon="qr-code"></i>客户端配置</h2>
+              <p>新生成的链接和二维码会使用此备注。</p>
+            </div>
+            <label>客户端备注
+              <input name="remark" type="text" placeholder="留空使用默认名称" autocomplete="off" aria-describedby="remark-length">
+              <small id="remark-length"></small>
+            </label>
+          </div>
+          <div class="preference">
+            <div class="preference-title">
+              <h2><i data-icon="sun"></i>外观</h2>
+              <p>主题在当前浏览器中立即生效。</p>
+            </div>
+            <label>主题
+              <select id="theme-choice">
+                <option value="system">跟随系统</option>
+                <option value="light">浅色</option>
+                <option value="dark">深色</option>
+              </select>
+            </label>
+          </div>
+          <div class="settings-footer row">
+            <button type="button" class="text" id="default-settings">恢复默认</button>
+            <span id="settings-status" role="status"></span>
+            <div class="actions">
+              <button type="button" class="btn" id="reset-settings">撤销修改</button>
+              <button type="submit" class="btn primary" id="save-settings">保存设置</button>
+            </div>
+          </div>
+        </form>
+      </section>
     </main>
   </div>
   <footer class="wrap">
@@ -163,16 +263,20 @@
   <dialog id="quality" aria-labelledby="quality-title">
     <div class="row"><h2 id="quality-title">IP 质量详情</h2><button class="icon close" aria-label="关闭"><i data-icon="x"></i></button></div>
     <div class="quality-summary">
-      <strong id="quality-ip"></strong>
-      <div id="quality-labels"></div>
+      <div>
+        <strong id="quality-ip"></strong>
+        <div id="quality-labels"></div>
+      </div>
+      <button class="btn primary" id="inspect"><i data-icon="activity"></i><span id="inspect-label">立即检测</span></button>
     </div>
-    <dl id="quality-info"></dl>
+    <div id="inspect-status" role="status" hidden></div>
     <dl class="quality-stats">
       <div><dt>出口实测</dt><dd id="quality-delay"></dd></div>
       <div><dt>公布带宽</dt><dd id="quality-speed"></dd></div>
       <div><dt>会话数</dt><dd id="quality-sessions"></dd></div>
     </dl>
-    <p>网络类型参考第三方标签。APNIC 地址段注册地、IP 定位和 VPNGate 所列国家或地区一致时，标为“疑似原生”。带宽和会话数来自 VPNGate 目录快照。</p>
+    <dl id="quality-info"></dl>
+    <p>“原生 · 实测”表示地址段登记地、IP 定位、目录地区和实测出口一致。住宅以 ProxyCheck 返回的 Residential 为准。带宽和会话数来自 VPNGate 目录快照。</p>
   </dialog>
   <dialog id="client" aria-labelledby="client-title">
     <div class="row"><h2 id="client-title">客户端配置</h2><button class="icon close" aria-label="关闭"><i data-icon="x"></i></button></div>

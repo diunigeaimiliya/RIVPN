@@ -108,7 +108,8 @@ def release_files():
         *PROGRAM, ".gitignore", ".github/workflows/ci.yml", "README.md", "CHANGELOG.md",
         "docs/dashboard.jpg", "docs/releasing.md", "scripts/release.py", "tests/dashboard.cjs",
         "tests/test_catalog.py", "tests/test_deploy.py", "tests/test_entry.py",
-        "tests/test_proxy.py", "tests/test_release.py", "tests/test_supervisor.py", "tests/test_web.py",
+        "tests/test_proxy.py", "tests/test_quality.py", "tests/test_release.py", "tests/test_supervisor.py",
+        "tests/test_web.py",
     ]
     for name in sorted(files):
         path = ROOT / name

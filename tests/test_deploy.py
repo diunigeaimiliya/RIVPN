@@ -27,7 +27,9 @@ class DeployTests(unittest.TestCase):
 
     def test_first_install_presets(self):
         for flags, country, port, device, table, suffix in (
-            ([], "日本", 7928, "tun0", 100, ""),
+            ([], "全球", 7928, "tun0", 100, ""),
+            (["all"], "全球", 7928, "tun0", 100, ""),
+            (["us"], "us", 7928, "tun0", 100, ""),
             (["jp"], "日本", 7928, "tun0", 100, ""),
             (["kr"], "韩国", 7938, "tun1", 101, "-kr"),
         ):

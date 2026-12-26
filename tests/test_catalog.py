@@ -93,7 +93,7 @@ class DirectoryTests(unittest.TestCase):
                 catalog.enrich_ip_info(nodes, path)
             self.assertEqual(sizes, [100, 1])
             self.assertEqual(nodes[0]["ip_type"], "")
-            self.assertEqual(nodes[1]["ip_type"], "residential")
+            self.assertEqual(nodes[1]["ip_type"], "ordinary")
             with patch("catalog.urllib.request.urlopen") as network:
                 catalog.enrich_ip_info(nodes[1:100], path)
                 network.assert_not_called()
@@ -142,6 +142,47 @@ class RegistrationTests(unittest.TestCase):
         b"apnic|JP|ipv4|8.8.8.0|256|20010101|assigned\n"
         b"apnic|KR|ipv4|8.8.10.0|512|20010101|allocated\n"
     )
+    global_report = (
+        b"2|nro|20261226|11|19821213|20261226|+0000\n"
+        b"nro|*|asn|*|1|summary\n"
+        b"nro|*|ipv4|*|9|summary\n"
+        b"nro|*|ipv6|*|1|summary\n"
+        b"arin|US|asn|1|1|19840101|assigned|example|e-stats\n"
+        b"iana|ZZ|ipv4|0.0.0.0|16777216|20140311|reserved|ietf|iana\n"
+        b"apnic|JP|ipv4|1.0.0.0|256|20010101|assigned|example|e-stats\n"
+        b"apnic|JP|ipv4|1.0.1.0|256|20010101|allocated|example|e-stats\n"
+        b"arin|US|ipv4|1.0.2.0|256|20010101|assigned|example|e-stats\n"
+        b"arin|ZZ|ipv4|1.0.3.0|256|20261226|available||e-stats\n"
+        b"ripencc|GB|ipv4|1.0.4.0|256|20010101|assigned|example|e-stats\n"
+        b"afrinic|ZA|ipv4|1.0.5.0|256|20010101|assigned|example|e-stats\n"
+        b"lacnic|BR|ipv4|1.0.6.0|256|20010101|assigned|example|e-stats\n"
+        b"ripencc|EU|ipv4|1.0.7.0|256|20010101|assigned|example|e-stats\n"
+        b"arin|US|ipv6|2001:db8::|32|20010101|assigned|example|e-stats\n"
+    )
+
+    def test_global_allocations_exclude_reserved_and_available_space(self):
+        table = registry.Allocations(io.BytesIO(self.global_report))
+        self.assertEqual(len(table.starts), 6)
+        for address, country, rir in (
+            ("0.0.0.1", "", ""), ("1.0.0.0", "JP", "APNIC"), ("1.0.1.255", "JP", "APNIC"),
+            ("1.0.2.0", "US", "ARIN"), ("1.0.3.1", "", ""), ("1.0.4.1", "GB", "RIPE NCC"),
+            ("1.0.5.1", "ZA", "AFRINIC"), ("1.0.6.1", "BR", "LACNIC"), ("1.0.7.1", "", "RIPE NCC"),
+        ):
+            with self.subTest(ip=address):
+                self.assertEqual((table.country(address), table.registry(address)), (country, rir))
+
+    def test_geolocation_override_and_unknowns(self):
+        table = registry.Allocations(io.BytesIO(self.global_report))
+        node = {"ip": "1.0.2.1", "country_code": "US", "geo_country": "JP"}
+        registry.annotate(node, table)
+        self.assertEqual((node["nativeness"], node["registry"]), ("mismatch", "ARIN"))
+        registry.annotate(node, table, geo_country="US")
+        self.assertEqual((node["nativeness"], node["geo_country"]), ("native", "US"))
+        for invalid in ("", "AP", "EU", "ZZ", "invalid"):
+            registry.annotate(node, table, geo_country=invalid)
+            self.assertEqual(node["nativeness"], "")
+        registry.annotate(node, None)
+        self.assertEqual((node["registered_country"], node["registry"]), ("", ""))
 
     def test_delegation_boundaries_and_gaps(self):
         table = registry.Allocations(io.BytesIO(self.report))
@@ -168,22 +209,41 @@ class RegistrationTests(unittest.TestCase):
         for data in (
             b"not a report", self.report.splitlines(keepends=True)[0],
             self.report.replace(b"8.8.10.0", b"8.8.8.0"), self.report.replace(b"256", b"0"),
+            self.global_report.replace(b"ipv4|*|9|summary", b"ipv4|*|8|summary"),
+            self.global_report.replace(b"1.0.3.0", b"1.0.2.255"),
+            self.global_report.replace(b"afrinic|ZA", b"unknown|ZA"),
         ):
             with self.assertRaises(ValueError):
                 registry.Allocations(io.BytesIO(data))
 
     def test_cache_reused_and_partial_download_cannot_overwrite_it(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "apnic.gz"
-            with patch("registry.urllib.request.urlopen", return_value=io.BytesIO(self.report)) as fetch:
+            path = Path(directory) / "rir.gz"
+            path.write_bytes(gzip.compress(self.report))
+            with patch("registry.urllib.request.urlopen", return_value=io.BytesIO(self.global_report)) as fetch:
                 for _ in range(2):
                     table, ttl = registry.load(path)
                     self.assertGreater(ttl, 0)
-                    self.assertEqual(table.country("8.8.8.8"), "JP")
+                    self.assertEqual((table.country("1.0.5.1"), table.registry("1.0.5.1")), ("ZA", "AFRINIC"))
                 fetch.assert_called_once()
             previous = path.read_bytes()
             with patch.object(registry, "TTL", 0), patch(
-                "registry.urllib.request.urlopen", return_value=io.BytesIO(self.report[:60])
+                "registry.urllib.request.urlopen", return_value=io.BytesIO(self.global_report[:160])
             ), self.assertRaises(ValueError):
                 registry.load(path)
             self.assertEqual(previous, path.read_bytes())
+            path.write_bytes(previous[:-2])
+            with patch("registry.urllib.request.urlopen", return_value=io.BytesIO(self.global_report)) as fetch:
+                table, _ = registry.load(path)
+                self.assertEqual(table.country("1.0.6.1"), "BR")
+                fetch.assert_called_once()
+
+    def test_cache_write_failure_keeps_verified_table_in_memory(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch("registry.urllib.request.urlopen", return_value=io.BytesIO(self.global_report)),
+            patch.object(registry.Allocations, "save", side_effect=OSError("disk full")),
+            self.assertLogs("registry", level="WARNING"),
+        ):
+            table, _ = registry.load(Path(directory) / "rir.gz")
+            self.assertEqual(table.country("1.0.6.1"), "BR")

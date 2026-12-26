@@ -2,7 +2,7 @@
 set -euo pipefail
 export LC_ALL=C.UTF-8
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-release=v0.0.3
+release=v0.0.4
 source_file=${BASH_SOURCE[0]:-}
 
 if [[ ${1:-} = --version ]]; then

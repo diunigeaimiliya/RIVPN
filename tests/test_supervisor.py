@@ -17,8 +17,8 @@ def candidate(ip):
         kind = "CERTIFICATE" if tag != "key" else "PRIVATE KEY"
         profile.extend([f"<{tag}>", f"-----BEGIN {kind}-----", "QUJD", f"-----END {kind}-----", f"</{tag}>"])
     return {
-        "id": f"JP_{ip}_443_udp", "ip": ip, "country": core.PREFERRED_COUNTRY, "country_code": "JP",
-        "ip_type": core.PREFERRED_IP_TYPE, "quality": core.PREFERRED_QUALITY,
+        "id": f"JP_{ip}_443_udp", "ip": ip, "country": "日本", "country_code": "JP",
+        "ip_type": "ordinary", "quality": "normal",
         "proto": "udp", "score": 1, "config_text": "\n".join(profile),
     }
 
@@ -91,7 +91,7 @@ class SupervisorTest(unittest.TestCase):
         for invalid in (
             dict(saved, verified_at=time.time() - core.RECOVERY_TTL),
             dict(saved, node=dict(self.old, ip=self.new["ip"])),
-            dict(saved, node=dict(self.old, ip_type="hosting")),
+            dict(saved, node=dict(self.old, country_code="KR")),
             dict(saved, node=dict(self.old, config_text=1)),
             {"node": None},
         ):
@@ -255,6 +255,7 @@ class SupervisorTest(unittest.TestCase):
         self.assertEqual([n["nativeness"] for n in manager.snapshot["nodes"]], ["", ""])
 
     def test_connected_relay_tracks_new_labels_even_after_leaving_directory(self):
+        self.manager.settings = dict(self.manager.settings, network="hosting")
         self.manager.record(self.valid)
         self.new.update(ip_type="proxy", quality="proxy")
         updated = {"ip": self.old["ip"], "ip_type": "mobile", "asn": "AS64500", "geo_country": "JP"}
@@ -265,21 +266,150 @@ class SupervisorTest(unittest.TestCase):
         self.assertEqual(len(status["nodes"]), 2)
         [active] = [node for node in status["nodes"] if node["active"]]
         self.assertEqual((active["asn"], active["ip_type"]), ("AS64500", "mobile"))
-        self.assertIn("error", self.manager.request("switch", self.new["id"]))
+        self.assertTrue(self.manager.request("switch", self.new["id"])["ok"])
         self.manager.finish_refresh(([self.new], {"ip": "9.9.9.9", "asn": "AS64501"}))
         self.assertEqual(self.manager.active["asn"], "AS64500")
 
-    def test_inspect_directory_without_selectable_nodes_and_keep_it_during_outage(self):
+    def test_directory_can_update_even_when_ip_labels_are_unavailable(self):
         manager = self.manager
         manager.active = None
+        manager.settings = dict(manager.settings, network="residential")
         self.new.update(ip_type="hosting", quality="datacenter")
         manager.finish_refresh(([self.new], {}))
         self.assertEqual(manager.snapshot["eligible"], [])
         self.assertEqual(manager.snapshot["nodes"][0]["ip_type"], "hosting")
         self.old.update(ip_type="", quality="")
         manager.finish_refresh(([self.old], {}))
-        self.assertEqual(manager.snapshot["nodes"][0]["ip_type"], "hosting")
-        self.assertGreater(manager.backoff, 30)
+        self.assertEqual(manager.snapshot["nodes"][0]["ip_type"], "")
+        self.assertEqual(manager.backoff, 30)
+
+    def test_global_fetch_and_selection_preferences_are_independent(self):
+        manager = self.manager
+        manager.save_preferences(dict(manager.settings, country="JP"))
+        self.new.update(country="韩国", country_code="KR", id="KR_8.8.8.8_443_udp")
+        with patch("catalog.fetch_candidates", return_value=[self.old, self.new]) as fetch, patch("catalog.enrich_ip_info"):
+            manager._fetch(time.monotonic() + 10)
+        fetch.assert_called_once_with(country=None)
+        _, result, _ = manager.commands.get_nowait()
+        manager.finish_refresh(result)
+        self.assertEqual(len(manager.snapshot["nodes"]), 2)
+        self.assertEqual(manager.snapshot["eligible"], [self.old["id"]])
+        self.assertIn("error", manager.request("inspect", "stale"))
+        self.assertTrue(manager.request("switch", self.new["id"])["ok"])
+        with patch("proxy.start_proxy") as start, patch("proxy.probe_exit") as probe:
+            start.return_value.server_address = ("127.0.0.1", 9000)
+            probe.return_value = dict(self.valid, proxy_ip=self.new["ip"], exit_country="KR")
+            manager.step()
+        self.assertEqual(manager.snapshot["country"], "韩国")
+        self.assertEqual(manager.snapshot["exit_country"], "KR")
+        self.assertEqual(manager.snapshot["settings"]["country"], "JP")
+
+    def test_settings_are_saved_atomically_reloaded_and_conflict_checked(self):
+        manager = self.manager
+        revision = manager.snapshot["settings_revision"]
+        updated = dict(manager.settings, country="KR", network="business", strategy="speed",
+                       min_mbps=1, max_sessions=10, remark="我的节点", check_seconds=15, refresh_minutes=5)
+        manager.state["refreshed_at"] = int(time.time())
+        response = manager.request("settings", if_revision=revision, settings=updated)
+        self.assertTrue(response["ok"])
+        self.assertIn("error", manager.request("settings", if_revision=revision, settings=updated))
+        manager.step()
+        self.assertEqual(manager.snapshot["last_action"]["id"], response["action_id"])
+        self.assertEqual(manager.snapshot["settings"], updated)
+        self.assertIs(manager.active, self.old)
+        self.assertEqual(manager.snapshot["eligible"], [])
+        self.assertAlmostEqual(manager.refresh_at - time.monotonic(), 300, delta=2)
+        self.assertAlmostEqual(manager.check_at - time.monotonic(), 15, delta=1)
+        self.assertEqual(manager.request("remark"), {"remark": "我的节点"})
+        self.assertIn("error", manager.request("settings", if_revision=revision, settings=updated))
+        self.assertEqual((core.DATA_DIR / "preferences.json").stat().st_mode & 0o777, 0o600)
+        manager.record(self.valid)
+        restored = core.Manager(Mock())
+        self.assertEqual(restored.settings, updated)
+        self.assertFalse(restored.nodes)
+
+    def test_disk_error_cannot_apply_settings(self):
+        manager = self.manager
+        original = manager.settings.copy()
+        revision = manager.snapshot["settings_revision"]
+        manager.request("settings", if_revision=revision, settings=dict(original, country="US"))
+        with patch.object(core, "atomic_write", side_effect=OSError), self.assertLogs("aimili", level="WARNING"):
+            manager.step()
+        self.assertEqual(manager.snapshot["settings_revision"], revision)
+        self.assertEqual(manager.settings, original)
+        self.assertFalse(manager.snapshot["last_action"]["ok"])
+
+    def test_residential_requires_explicit_recent_evidence_and_respects_bandwidth(self):
+        manager = self.manager
+        manager.settings = dict(manager.settings, network="residential", min_mbps=15, max_sessions=5)
+        self.old.update(ip_type="residential", speed_bps=15_000_000, sessions=5)
+        self.assertFalse(manager.preferred(self.old))
+        row = {"quality_at": int(time.time()), "network_type": "Business"}
+        manager.evidence[self.old["ip"]] = row
+        self.assertFalse(manager.preferred(self.old))
+        row["network_type"] = "Residential"
+        self.assertTrue(manager.preferred(self.old))
+        self.old["sessions"] = 6
+        self.assertFalse(manager.preferred(self.old))
+        self.old.update(sessions=1, speed_bps=14_999_999)
+        self.assertFalse(manager.preferred(self.old))
+        row["quality_at"] -= 86400
+        self.old["speed_bps"] = 15_000_000
+        self.assertFalse(manager.preferred(self.old))
+        manager.publish()
+        self.assertNotIn("network_type", manager.snapshot["nodes"][0])
+
+    @patch("proxy.start_proxy")
+    @patch("proxy.probe_exit")
+    def test_manual_inspection_verifies_another_exit_without_switching(self, probe, start):
+        manager = self.manager
+        manager.record(self.valid)
+        start.return_value.server_address = ("127.0.0.1", 9000)
+        probe.return_value = dict(self.valid, proxy_ip=self.new["ip"])
+        info = {"network_type": "Business", "network_country": "US", "quality_at": int(time.time())}
+        ticket = manager.request("inspect", self.new["id"])["action_id"]
+        with patch.object(manager.lookup, "update", return_value={self.new["ip"]: info}) as query:
+            manager.step()
+        query.assert_called_once_with([self.new["ip"]], manual=True)
+        start.return_value.close.assert_called_once()
+        self.staging.close.assert_called_once()
+        manager.tunnel.close.assert_not_called()
+        self.assertIs(manager.active, self.old)
+        self.assertEqual(manager.gateway.device, "aim0")
+        self.assertEqual(manager.snapshot["proxy_ip"], self.old["ip"])
+        self.assertEqual(manager.snapshot["last_action"]["id"], ticket)
+        self.assertEqual(manager.snapshot["nodes"][1]["network_type"], "Business")
+        self.assertEqual(manager.snapshot["nodes"][1]["nativeness"], "mismatch")
+        self.assertEqual(self.new["probe_status"], "available")
+        self.assertGreater(self.new["probed_at"], 0)
+        probe.return_value = self.valid
+        manager.request("inspect", self.new["id"])
+        with patch.object(manager.lookup, "update", side_effect=ValueError("额度已用完")):
+            manager.step()
+        self.assertFalse(manager.snapshot["last_action"]["ok"])
+        self.assertIn("额度已用完", manager.snapshot["last_action"]["message"])
+        self.assertEqual(self.new["probe_status"], "unavailable")
+        self.assertIs(manager.active, self.old)
+
+    def test_explicit_reselect_ranks_and_excludes_disallowed_nodes(self):
+        manager = self.manager
+        third = candidate("8.8.4.4")
+        third.update(speed_bps=5_000_000, sessions=2)
+        self.new.update(speed_bps=15_000_000, sessions=4)
+        manager.nodes.append(third)
+        manager.settings = dict(manager.settings, strategy="speed")
+        self.assertIs(manager.ranked_candidates()[0], self.new)
+        manager.settings = dict(manager.settings, strategy="sessions")
+        manager.request("reselect")
+        with patch.object(manager, "switch", side_effect=[False, True]) as switch:
+            manager.step()
+        self.assertEqual([call.args[0] for call in switch.call_args_list], [third, self.new])
+        manager.settings = dict(manager.settings, country="US")
+        manager.request("reselect")
+        with patch.object(manager, "switch") as switch:
+            manager.step()
+            switch.assert_not_called()
+        self.assertFalse(manager.snapshot["last_action"]["ok"])
 
     @patch("proxy.probe_exit")
     def test_manual_action_queued_during_health_check_precedes_automatic_retry(self, probe):
